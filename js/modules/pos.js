@@ -9,6 +9,7 @@ import * as Catalog from '../services/catalog.js';
 import * as Posting from '../services/posting.js';
 import * as Printer from '../printer/printer.js';
 import * as Scanner from '../scanner/scanner.js';
+import { variantMatrix } from '../core/views.js';
 import { partyPicker } from './parties.js';
 
 const $ = window.jQuery;
@@ -127,13 +128,42 @@ function renderGrid() {
   const list = Catalog.searchProducts(q, { limit: 120, categoryId: browseCat });
   const cats = Catalog.allCategories();
   $root.find('.cat-chips').html(`<span class="chip ${!browseCat ? 'active' : ''}" data-cat="">All</span>` + cats.map((c) => `<span class="chip ${browseCat === c.id ? 'active' : ''}" data-cat="${esc(c.id)}">${esc(c.name)}</span>`).join(''));
-  $root.find('.product-grid').html(list.length ? list.map((p) => `
+  // Variations of one item (every size and colour of a shirt) share one tile that opens a quantity grid.
+  const seen = new Set();
+  const tiles = [];
+  for (const p of list) {
+    if (p.groupId) {
+      if (seen.has(p.groupId)) continue;
+      seen.add(p.groupId);
+      const g = groupSummary(p.groupId);
+      if (!g) continue;
+      tiles.push(`<button class="product-tile" data-group="${esc(p.groupId)}">
+        ${g.image ? `<img src="${g.image}" alt="" loading="lazy">` : `<div class="ph tint-${UI.tintFor(g.name)}">${esc(UI.initials(g.name))}</div>`}
+        <div class="n">${esc(g.name)} <span class="var-badge"><i class="bi bi-diagram-3"></i>${g.count}</span></div>
+        <div class="p">${g.price}</div>
+        ${g.tracked ? `<div class="s">Stock: ${fmtQty(g.stock)}</div>` : ''}
+      </button>`);
+      continue;
+    }
+    tiles.push(`
     <button class="product-tile" data-id="${esc(p.id)}">
       ${p.image ? `<img src="${p.image}" alt="" loading="lazy">` : `<div class="ph tint-${UI.tintFor(p.name)}">${esc(UI.initials(p.name))}</div>`}
       <div class="n">${esc(p.name)}</div>
       <div class="p">${fmtNum(priceOf(p))}</div>
       ${p.trackStock !== false ? `<div class="s">Stock: ${fmtQty(p.stock)}</div>` : ''}
-    </button>`).join('') : UI.emptyState('No products', 'box'));
+    </button>`);
+  }
+  $root.find('.product-grid').html(tiles.length ? tiles.join('') : UI.emptyState('No products', 'box'));
+}
+
+// Summary of an item's active variations for tiles and search rows.
+function groupSummary(groupId) {
+  const ms = Catalog.groupMembers(groupId).filter((p) => p.active);
+  if (!ms.length) return null;
+  const prices = ms.map(priceOf); const lo = Math.min(...prices); const hi = Math.max(...prices);
+  const tracked = ms.filter((p) => p.trackStock !== false);
+  return { name: ms[0].groupName || ms[0].name, image: ms[0].image, count: ms.length, price: lo === hi ? fmtNum(lo) : `${fmtNum(lo)} – ${fmtNum(hi)}`,
+    tracked: tracked.length > 0, stock: tracked.reduce((s, p) => s + (p.stock || 0), 0) };
 }
 
 // ---------- cart operations ----------
@@ -172,13 +202,76 @@ let results = [];
 const doSearch = debounce(() => {
   const q = $root.find('.pos-q').val().trim();
   if (!q) return hideResults();
-  results = Catalog.searchProducts(q, { limit: 25 });
-  $root.find('.search-results').removeClass('d-none').html(results.length ? results.map((p, i) => `
+  // One row per item with variations; picking it opens the quantity grid instead of adding a single size.
+  const seen = new Set();
+  results = [];
+  for (const p of Catalog.searchProducts(q, { limit: 25 })) {
+    if (!p.groupId) { results.push(p); continue; }
+    if (seen.has(p.groupId)) continue;
+    seen.add(p.groupId);
+    if (groupSummary(p.groupId)) results.push({ group: p.groupId });
+  }
+  $root.find('.search-results').removeClass('d-none').html(results.length ? results.map((p, i) => {
+    if (p.group) {
+      const g = groupSummary(p.group);
+      return `<button class="list-row ${i === 0 ? 'bg-body-secondary' : ''}" data-i="${i}">
+      <div class="main"><div class="title">${esc(g.name)} <span class="var-badge"><i class="bi bi-diagram-3"></i>${g.count}</span></div><div class="sub">Tap to enter quantities by size and colour</div></div>
+      <div class="end"><div class="fw-semibold money">${g.price}</div>${g.tracked ? `<div class="sub">stock ${fmtQty(g.stock)}</div>` : ''}</div>
+    </button>`;
+    }
+    return `
     <button class="list-row ${i === 0 ? 'bg-body-secondary' : ''}" data-i="${i}">
       <div class="main"><div class="title">${esc(p.name)}</div><div class="sub">${esc([p.author, p.sku, p.barcode].filter(Boolean).join(' · '))}</div></div>
       <div class="end"><div class="fw-semibold money">${fmtNum(priceOf(p))}</div>${p.trackStock !== false ? `<div class="sub">stock ${fmtQty(p.stock)}</div>` : ''}</div>
-    </button>`).join('') : `<div class="p-3 text-body-secondary small">No products match "${esc(q)}".${Auth.can('product.edit') ? ' <a href="#" class="quick-add-link">Add new product</a>' : ''}</div>`);
+    </button>`;
+  }).join('') : `<div class="p-3 text-body-secondary small">No products match "${esc(q)}".${Auth.can('product.edit') ? ' <a href="#" class="quick-add-link">Add new product</a>' : ''}</div>`);
 }, 120);
+
+// Quantity grid for an item with variations: one box per size and colour, so a whole delivery (or order) is entered
+// at once. Boxes start at what is already in the cart, so reopening it edits those lines; blank or 0 removes a line.
+async function openVariantGrid(groupId) {
+  const members = Catalog.groupMembers(groupId).filter((p) => p.active);
+  if (!members.length) { UI.toast('This item has no active variations', 'warning'); return; }
+  const name = members[0].groupName || members[0].name;
+  const sale = isSale();
+  const lineOf = (p) => st.lines.find((l) => l.productId === p.id && !l.discount);
+  const qtyInput = (p) => `<input class="form-control form-control-sm text-center vq" name="q_${esc(p.id)}" data-id="${esc(p.id)}" inputmode="decimal" placeholder="0" value="${lineOf(p) ? fmtQty(lineOf(p).qty).replace(/,/g, '') : ''}" aria-label="${esc(p.name)}">`;
+  const cell = (p) => `<div class="qcell">${qtyInput(p)}${p.trackStock === false ? '' : `<small>stock ${fmtQty(p.stock)}</small>`}</div>`;
+  const body = variantMatrix(members, cell) || `<div class="list-card">${members.map((p) => `<div class="list-row"><div class="main"><div class="title">${esc(p.variant || p.name)}</div>
+    <div class="sub">${p.trackStock === false ? '' : `stock ${fmtQty(p.stock)} · `}${fmtNum(priceOf(p))}</div></div><div style="width:90px">${qtyInput(p)}</div></div>`).join('')}</div>`;
+  const entries = await UI.formModal({
+    title: name, size: 'lg', submitLabel: sale ? 'Add to cart' : 'Add to purchase',
+    body: `<p class="small text-body-secondary mb-2">${sale ? 'Enter the quantity for each variation.' : 'Enter the quantity received for each variation.'} Leave a box empty for none.</p>${body}
+      <div class="d-flex justify-content-between mt-3 fw-semibold"><span>Total qty <span class="gt-qty">0</span></span><span>${esc(cur())} <span class="gt-amt">0.00</span></span></div>`,
+    onShown: ($m) => {
+      const recalc = () => {
+        let q = 0; let a = 0;
+        for (const p of members) { const n = round3(num($m.find(`[data-id="${p.id}"]`).val())); if (n > 0) { q += n; a += n * priceOf(p); } }
+        $m.find('.gt-qty').text(fmtQty(q)); $m.find('.gt-amt').text(fmtNum(a));
+      };
+      $m.on('input', '.vq', recalc); $m.on('focus', '.vq', function () { this.select(); });
+      recalc(); $m.find('.vq').first().trigger('focus');
+    },
+    onSubmit: (v) => members.map((p) => {
+      const qty = round3(num(v[`q_${p.id}`]));
+      if (qty < 0) throw new AppError('Quantities cannot be negative.');
+      return { p, qty };
+    }),
+  });
+  if (!entries) return;
+  const fresh = []; let over = 0;
+  for (const { p, qty } of entries) {
+    const i = st.lines.findIndex((l) => l.productId === p.id && !l.discount);
+    if (qty > 0) {
+      if (i >= 0) st.lines[i].qty = qty;
+      else fresh.push({ productId: p.id, name: p.name, unit: p.unit, qty, rate: priceOf(p), discount: 0 });
+      if (sale && !st.editId && p.trackStock !== false && !getSettings().allowNegativeStock && qty > (p.stock || 0)) over++;
+    } else if (i >= 0) st.lines.splice(i, 1);
+  }
+  st.lines.unshift(...fresh);
+  renderLines();
+  if (over) UI.toast(`${over} variation${over === 1 ? ' exceeds' : 's exceed'} the stock on hand`, 'warning', 3500);
+}
 
 async function editLine(i) {
   const l = st.lines[i];
@@ -413,11 +506,21 @@ export default {
         if (!q) return;
         const exact = Catalog.findByCode(q);
         if (exact) { addProduct(exact); UI.beep(); }
-        else { const r = Catalog.searchProducts(q, { limit: 2 }); if (r.length) addProduct(r[0]); else { UI.toast(`No product found for "${q}"`, 'warning'); return; } }
+        else {
+          const r = Catalog.searchProducts(q, { limit: 2 });
+          if (!r.length) { UI.toast(`No product found for "${q}"`, 'warning'); return; }
+          // A variation typed in full is added directly; otherwise an item with variations opens its quantity grid.
+          const whole = r.find((x) => x.name.toLowerCase() === q.toLowerCase());
+          if (whole) addProduct(whole); else if (r[0].groupId) openVariantGrid(r[0].groupId); else addProduct(r[0]);
+        }
         $q.val(''); hideResults();
       } else if (e.key === 'Escape') { $q.val(''); hideResults(); }
     });
-    $root.on('click', '.search-results [data-i]', function () { addProduct(results[+this.dataset.i]); $q.val(''); hideResults(); $q.trigger('focus'); });
+    $root.on('click', '.search-results [data-i]', function () {
+      const r = results[+this.dataset.i];
+      $q.val(''); hideResults();
+      if (r.group) openVariantGrid(r.group); else { addProduct(r); $q.trigger('focus'); }
+    });
     $root.on('click', '.quick-add-link', (e) => { e.preventDefault(); quickAdd($q.val().trim()); });
     $(document).on('click.posres', (e) => { if (!$(e.target).closest('.pos-search').length) hideResults(); });
 
@@ -453,10 +556,11 @@ export default {
     $root.on('click', '.btn-close-browse', () => $root.find('.pos').removeClass('show-browse'));
     $root.on('input', '.browse-q', debounce(renderGrid, 150));
     $root.on('click', '.cat-chips [data-cat]', function () { browseCat = this.dataset.cat || null; renderGrid(); });
-    $root.on('click', '.product-tile', function () {
+    $root.on('click', '.product-tile[data-id]', function () {
       addProduct(Catalog.product(this.dataset.id));
       if (!window.matchMedia('(min-width: 992px)').matches) UI.toast('Added', 'success', 800);
     });
+    $root.on('click', '.product-tile[data-group]', function () { openVariantGrid(this.dataset.group); });
     detachWedge = Scanner.attachWedge(addByCode);
   },
   destroy() {

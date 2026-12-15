@@ -2,8 +2,9 @@
 import * as idb from '../db/idb.js';
 import * as UI from '../core/ui.js';
 import { esc, fmtNum, fmtQty, fmtDate, fmtDateTime, fmtTime, today, uuid, num, round2, AppError, debounce } from '../core/utils.js';
-import { money, dateFilter, bindDateFilter, pager } from '../core/views.js';
+import { money, dateFilter, bindDateFilter, pager, variantMatrix } from '../core/views.js';
 import * as Auth from '../services/auth.js';
+import * as Catalog from '../services/catalog.js';
 import * as Posting from '../services/posting.js';
 import * as Printer from '../printer/printer.js';
 
@@ -56,6 +57,35 @@ async function renderList(el, kind) {
 }
 
 // ---------- document view ----------
+// Lines of an item with variations (several sizes/colours on one document) are shown together: a header row with the
+// totals and, below it, a grid of quantities with the rate under each. Single lines and other items stay as they are.
+function itemRows(items) {
+  const lineRow = (i) => `<tr><td>${esc(i.name)}${i.sku ? `<div class="small text-body-secondary">${esc(i.sku)}</div>` : ''}</td><td class="num">${fmtQty(i.qty)} ${esc(i.unit || '')}</td><td class="num">${fmtNum(i.rate)}</td><td class="num">${i.discount ? fmtNum(i.discount) : ''}</td><td class="num">${fmtNum(i.amount)}</td></tr>`;
+  const groups = new Map();
+  for (const i of items) {
+    const p = Catalog.product(i.productId);
+    if (p?.groupId) { if (!groups.has(p.groupId)) groups.set(p.groupId, []); groups.get(p.groupId).push({ ...i, variant: p.variant, groupName: p.groupName }); }
+  }
+  const out = []; const done = new Set();
+  for (const i of items) {
+    const gid = Catalog.product(i.productId)?.groupId;
+    const ms = gid ? groups.get(gid) : null;
+    // Show variations in the item's own order (S, M, L), not the order the lines were entered.
+    if (ms) { const order = Catalog.groupMembers(gid).map((p) => p.id); ms.sort((a, b) => order.indexOf(a.productId) - order.indexOf(b.productId)); }
+    if (!ms || ms.length < 2) { out.push(lineRow(i)); continue; }
+    if (done.has(gid)) continue;
+    done.add(gid);
+    const sum = (f) => ms.reduce((s, m) => s + (m[f] || 0), 0);
+    const matrix = variantMatrix(ms, (m) => `<span class="vcell static">${fmtQty(m.qty)}<small>${fmtNum(m.rate)}</small></span>`);
+    const detail = matrix ? `${matrix}<div class="small text-body-secondary mt-1">Each box shows the quantity, with the rate underneath.</div>`
+      : `<table class="table table-sm mb-0"><tbody>${ms.map((m) => `<tr><td>${esc(m.variant || m.name)}</td><td class="num">${fmtQty(m.qty)}</td><td class="num">${fmtNum(m.rate)}</td><td class="num">${fmtNum(m.amount)}</td></tr>`).join('')}</tbody></table>`;
+    out.push(`<tr class="grp-doc" role="button" tabindex="0" aria-expanded="true"><td class="fw-semibold">${esc(ms[0].groupName || ms[0].name)} <span class="var-badge"><i class="bi bi-diagram-3"></i>${ms.length}</span> <i class="bi bi-chevron-down grp-chev"></i></td>
+      <td class="num fw-semibold">${fmtQty(sum('qty'))} ${esc(ms[0].unit || '')}</td><td class="num"></td><td class="num">${sum('discount') ? fmtNum(sum('discount')) : ''}</td><td class="num fw-semibold">${fmtNum(sum('amount'))}</td></tr>
+      <tr class="grp-doc-panel"><td colspan="5">${detail}</td></tr>`);
+  }
+  return out.join('');
+}
+
 async function renderDoc(el, kind, id) {
   const k = K[kind];
   const $el = $(el).off();
@@ -87,7 +117,7 @@ async function renderDoc(el, kind, id) {
           </div>
           <div class="table-responsive"><table class="table table-sm table-report mb-0">
             <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Disc</th><th class="num">Amount</th></tr></thead>
-            <tbody>${items.map((i) => `<tr><td>${esc(i.name)}${i.sku ? `<div class="small text-body-secondary">${esc(i.sku)}</div>` : ''}</td><td class="num">${fmtQty(i.qty)} ${esc(i.unit || '')}</td><td class="num">${fmtNum(i.rate)}</td><td class="num">${i.discount ? fmtNum(i.discount) : ''}</td><td class="num">${fmtNum(i.amount)}</td></tr>`).join('')}</tbody>
+            <tbody>${itemRows(items)}</tbody>
           </table></div></div></div>
         ${returns.length ? `<h2 class="h6">Returns</h2><div class="list-card mb-3">${returns.map((r) => `<a class="list-row" href="#/returns/${kind}/${encodeURIComponent(r.id)}"><div class="main"><div class="title">${esc(r.number)} ${r.status === 'void' ? '<span class="badge text-bg-danger">Void</span>' : ''}</div><div class="sub">${fmtDate(r.date)} · ${r.items.length} item(s)</div></div><div class="end money">${fmtNum(r.total)}</div></a>`).join('')}</div>` : ''}
       </div>
@@ -111,6 +141,11 @@ async function renderDoc(el, kind, id) {
           ${d.note ? `<div><span class="text-body-secondary">Note:</span> ${esc(d.note)}</div>` : ''}
         </div></div>
       </div></div>`);
+  $el.on('click keydown', '.grp-doc', function (e) {
+    if (e.type === 'keydown' && e.key !== 'Enter') return;
+    const open = $(this).attr('aria-expanded') === 'true';
+    $(this).attr('aria-expanded', String(!open)).toggleClass('closed', open).next('.grp-doc-panel').toggleClass('d-none', open);
+  });
   $el.on('click', '.btn-print', () => Printer.printDocument(kind, d));
   $el.on('click', '.btn-return', async () => { const r = await returnDialog(kind, d); if (r) location.hash = `#/returns/${kind}/${r.id}`; });
   $el.on('click', '.btn-void', async () => {
