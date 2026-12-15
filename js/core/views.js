@@ -1,6 +1,8 @@
 // Reusable view fragments: document links, ledger tables, date filters, balance formatting.
-import { esc, fmtNum, fmtDate, today, monthStart } from './utils.js';
+import { esc, fmtNum, fmtQty, fmtDate, today, monthStart } from './utils.js';
 import { getSettings } from './settings.js';
+import * as idb from '../db/idb.js';
+import * as Catalog from '../services/catalog.js';
 
 export const cur = () => getSettings().currency;
 export const money = (n) => `${esc(cur())} ${fmtNum(n)}`;
@@ -58,10 +60,80 @@ export function bindDateFilter($root, cb) {
   });
 }
 
-export function ledgerTable(led, { debitNormal = true, showAccount = false, accountName = null } = {}) {
-  const rows = led.rows.map((e) => `<tr>
+// Lines of an item with variations (several sizes/colours on one document) are shown together: a header row with the
+// totals and, below it, a grid of quantities with the rate under each. Single lines and other items stay as they are.
+// withDisc: false for documents without a Discount column (returns).
+export function itemRows(items, withDisc = true) {
+  const cols = withDisc ? 5 : 4;
+  const lineRow = (i) => `<tr><td>${esc(i.name)}${i.sku ? `<div class="small text-body-secondary">${esc(i.sku)}</div>` : ''}</td><td class="num">${fmtQty(i.qty)} ${esc(i.unit || '')}</td><td class="num">${fmtNum(i.rate)}</td>${withDisc ? `<td class="num">${i.discount ? fmtNum(i.discount) : ''}</td>` : ''}<td class="num">${fmtNum(i.amount)}</td></tr>`;
+  const groups = new Map();
+  for (const i of items) {
+    const p = Catalog.product(i.productId);
+    if (p?.groupId) { if (!groups.has(p.groupId)) groups.set(p.groupId, []); groups.get(p.groupId).push({ ...i, variant: p.variant, groupName: p.groupName }); }
+  }
+  const out = []; const done = new Set();
+  for (const i of items) {
+    const gid = Catalog.product(i.productId)?.groupId;
+    const ms = gid ? groups.get(gid) : null;
+    // Show variations in the item's own order (S, M, L), not the order the lines were entered.
+    if (ms) { const order = Catalog.groupMembers(gid).map((p) => p.id); ms.sort((a, b) => order.indexOf(a.productId) - order.indexOf(b.productId)); }
+    if (!ms || ms.length < 2) { out.push(lineRow(i)); continue; }
+    if (done.has(gid)) continue;
+    done.add(gid);
+    const sum = (f) => ms.reduce((s, m) => s + (m[f] || 0), 0);
+    const matrix = variantMatrix(ms, (m) => `<span class="vcell static">${fmtQty(m.qty)}<small>${fmtNum(m.rate)}</small></span>`);
+    const detail = matrix ? `${matrix}<div class="small text-body-secondary mt-1">Each box shows the quantity, with the rate underneath.</div>`
+      : `<table class="table table-sm mb-0"><tbody>${ms.map((m) => `<tr><td>${esc(m.variant || m.name)}</td><td class="num">${fmtQty(m.qty)}</td><td class="num">${fmtNum(m.rate)}</td><td class="num">${fmtNum(m.amount)}</td></tr>`).join('')}</tbody></table>`;
+    out.push(`<tr class="grp-doc" role="button" tabindex="0" aria-expanded="true"><td class="fw-semibold">${esc(ms[0].groupName || ms[0].name)} <span class="var-badge"><i class="bi bi-diagram-3"></i>${ms.length}</span> <i class="bi bi-chevron-down grp-chev"></i></td>
+      <td class="num fw-semibold">${fmtQty(sum('qty'))} ${esc(ms[0].unit || '')}</td><td class="num"></td>${withDisc ? `<td class="num">${sum('discount') ? fmtNum(sum('discount')) : ''}</td>` : ''}<td class="num fw-semibold">${fmtNum(sum('amount'))}</td></tr>
+      <tr class="grp-doc-panel"><td colspan="${cols}">${detail}</td></tr>`);
+  }
+  return out.join('');
+}
+
+// Ledger rows of these types are documents whose items can be shown under the row: [store, item store, foreign key].
+const LEDGER_DOCS = { sale: ['sales', 'saleItems', 'saleId'], purchase: ['purchases', 'purchaseItems', 'purchaseId'], saleReturn: ['saleReturns'], purchaseReturn: ['purchaseReturns'] };
+
+async function loadDocItems(ref, id) {
+  const [store, itemStore, fk] = LEDGER_DOCS[ref];
+  const d = await idb.get(store, id);
+  if (!d) return { items: [], withDisc: false };
+  if (!itemStore) return { items: d.items || [], withDisc: false };
+  const items = d.status === 'void' ? (d.voidedItems || []) : await idb.getAllByIndex(itemStore, fk, id);
+  return { items: items.sort((a, b) => a.line - b.line), withDisc: true };
+}
+
+// Makes the document rows of a ledger table expandable: the document's items appear under the row, with the
+// variations of one item (sizes / colours) grouped into a quantity grid. Call once on the page's container.
+export function bindLedgerDetails($root) {
+  $root.on('click keydown', 'tr.led-row', async function (e) {
+    if (e.type === 'keydown' && e.key !== 'Enter') return;
+    if ($(e.target).closest('a').length) return; // the document link still navigates
+    const $tr = $(this); const open = $tr.attr('aria-expanded') === 'true';
+    $tr.attr('aria-expanded', String(!open));
+    if (open) { $tr.next('tr.led-detail').remove(); return; }
+    const $d = $(`<tr class="led-detail"><td colspan="${$tr.children().length}"><div class="led-detail-box"><span class="small text-body-secondary">Loading…</span></div></td></tr>`).insertAfter($tr);
+    try {
+      const { items, withDisc } = await loadDocItems(this.dataset.ref, this.dataset.id);
+      $d.find('.led-detail-box').html(items.length
+        ? `<table class="table table-sm table-report mb-0"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th>${withDisc ? '<th class="num">Disc</th>' : ''}<th class="num">Amount</th></tr></thead><tbody>${itemRows(items, withDisc)}</tbody></table>`
+        : '<span class="small text-body-secondary">No item lines on this document.</span>');
+    } catch (err) { console.warn(err); $d.find('.led-detail-box').text('Could not load the items.'); }
+  });
+  // Group rows inside an expanded detail fold the same way as on the document page.
+  $root.on('click keydown', '.led-detail tr.grp-doc', function (e) {
+    if (e.type === 'keydown' && e.key !== 'Enter') return;
+    const open = $(this).attr('aria-expanded') === 'true';
+    $(this).attr('aria-expanded', String(!open)).toggleClass('closed', open).next('.grp-doc-panel').toggleClass('d-none', open);
+  });
+}
+
+// payments: false for customer / supplier ledgers, where only the document's own row expands (not its payment or refund row).
+export function ledgerTable(led, { debitNormal = true, showAccount = false, accountName = null, payments = true } = {}) {
+  const opens = (e) => LEDGER_DOCS[e.refType] && (payments || !/^(Payment|Refund)/.test(e.memo || ''));
+  const rows = led.rows.map((e) => `<tr${opens(e) ? ` class="led-row" data-ref="${esc(e.refType)}" data-id="${esc(e.txnId)}" aria-expanded="false" role="button" tabindex="0"` : ''}>
       <td class="text-nowrap">${fmtDate(e.date)}</td>
-      <td class="text-nowrap">${refLink(e.refType, e.txnId, e.refNo || '')}<div class="small text-body-secondary">${esc(REF_LABELS[e.refType] || e.refType)}</div></td>
+      <td class="text-nowrap">${opens(e) ? '<i class="bi bi-chevron-down grp-chev"></i> ' : ''}${refLink(e.refType, e.txnId, e.refNo || '')}<div class="small text-body-secondary">${esc(REF_LABELS[e.refType] || e.refType)}</div></td>
       ${showAccount ? `<td>${esc(accountName ? accountName(e.accountId) : e.accountId)}</td>` : ''}
       <td class="small">${esc(e.memo)}</td>
       <td class="num">${e.debit ? fmtNum(e.debit) : ''}</td>

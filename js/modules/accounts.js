@@ -2,7 +2,7 @@
 import * as idb from '../db/idb.js';
 import * as UI from '../core/ui.js';
 import { esc, today, monthStart } from '../core/utils.js';
-import { balText, dateFilter, bindDateFilter, ledgerTable } from '../core/views.js';
+import { balText, dateFilter, bindDateFilter, ledgerTable, bindLedgerDetails } from '../core/views.js';
 import * as Auth from '../services/auth.js';
 import * as Posting from '../services/posting.js';
 import { printHTML } from '../printer/printer.js';
@@ -72,6 +72,7 @@ async function renderDetail(el, id) {
   };
   await load();
   bindDateFilter($el, (f, t) => { from = f; to = t; load(); });
+  bindLedgerDetails($el);
   $el.on('click', '.btn-edit', async () => { if (await editAccount(a)) renderDetail(el, id); });
   $el.on('click', '.btn-del', async () => {
     if (!await UI.confirmDialog(`Delete account "${a.name}"? Accounts with transactions are deactivated instead.`, { okLabel: 'Delete', okClass: 'btn-danger' })) return;

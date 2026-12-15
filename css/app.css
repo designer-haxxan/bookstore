@@ -540,3 +540,12 @@ a.vcell { display: block; text-align: center; text-decoration: none; }
 .print-report .grp-chev { display: none; }
 .print-report tr.grp-rep td { background: #eee; font-weight: bold; }
 .print-report tr.grp-child td:first-child { padding-left: 16px; }
+
+/* Ledgers: document rows expand to show their items (variations grouped) */
+tr.led-row { cursor: pointer; }
+tr.led-row .grp-chev { display: inline-block; color: var(--bs-secondary-color); transition: transform .25s var(--ease); transform: rotate(-90deg); }
+tr.led-row[aria-expanded="true"] .grp-chev { transform: none; }
+tr.led-detail > td { background: var(--bs-tertiary-bg); padding: 6px 12px 10px !important; animation: fadeIn .25s both; }
+tr.led-detail table { --bs-table-bg: transparent; }
+/* On a narrow screen the ledger table scrolls sideways; keep the expanded items inside the visible part. */
+.led-detail-box { position: sticky; left: 0; width: min(100%, calc(100vw - 52px)); overflow-x: auto; }

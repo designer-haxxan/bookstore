@@ -1,7 +1,7 @@
 // Customers & suppliers: list, create/edit, ledger/statement, payments.
 import * as UI from '../core/ui.js';
 import { esc, today, monthStart, debounce } from '../core/utils.js';
-import { balText, dateFilter, bindDateFilter, ledgerTable, pager } from '../core/views.js';
+import { balText, dateFilter, bindDateFilter, ledgerTable, bindLedgerDetails, pager } from '../core/views.js';
 import * as Auth from '../services/auth.js';
 import * as Catalog from '../services/catalog.js';
 import * as Posting from '../services/posting.js';
@@ -114,10 +114,11 @@ async function renderDetail(el, kind, id) {
     const total = await Posting.accountBalance(acc);
     $el.find('.bal').html(balText(total, debitNormal));
     led = await Posting.ledger(acc, from, to);
-    $el.find('.ledger').html(ledgerTable(led, { debitNormal }));
+    $el.find('.ledger').html(ledgerTable(led, { debitNormal, payments: false }));
   };
   await load();
   bindDateFilter($el, (f, t) => { from = f; to = t; load(); });
+  bindLedgerDetails($el);
   $el.on('click', '.btn-edit', async () => { if (await editParty(kind, Catalog.party(kind, id))) renderDetail(el, kind, id); });
   $el.on('click', '.btn-del', async () => {
     if (!await UI.confirmDialog(`Delete ${p.name}? If there are transactions, the ${one.toLowerCase()} will be deactivated instead.`, { okLabel: 'Delete', okClass: 'btn-danger' })) return;

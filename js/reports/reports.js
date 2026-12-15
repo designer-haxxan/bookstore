@@ -2,7 +2,7 @@
 import * as idb from '../db/idb.js';
 import * as UI from '../core/ui.js';
 import { esc, fmtNum, fmtQty, fmtDate, fmtTime, today, monthStart, round2, round3, toCSV, downloadFile } from '../core/utils.js';
-import { money, balText, ledgerTable, REF_LABELS, rangeFor } from '../core/views.js';
+import { money, balText, ledgerTable, bindLedgerDetails, REF_LABELS, rangeFor } from '../core/views.js';
 import { getSettings } from '../core/settings.js';
 import * as Auth from '../services/auth.js';
 import * as Catalog from '../services/catalog.js';
@@ -60,11 +60,11 @@ function docRows(docs, partyKey, route) {
 const docCols = (party) => [C('No'), C('Date', 'date'), C(party), C('Discount', 'money'), C('Tax', 'money'), C('Total', 'money'), C('Paid', 'money'), C('Balance', 'money')];
 const docFoot = (docs) => ['Total', '', `${docs.length} docs`, sum(docs, 'discount'), sum(docs, 'tax'), sum(docs, 'total'), sum(docs, 'paid'), sum(docs, 'balance')];
 
-async function ledgerReport(accountId, from, to, debitNormal, title) {
+async function ledgerReport(accountId, from, to, debitNormal, title, opts = {}) {
   const led = await Posting.ledger(accountId, from, to);
   return {
     summary: [['Opening', balText(led.opening, debitNormal)], ['Debits', money(led.debit)], ['Credits', money(led.credit)], ['Closing', balText(led.closing, debitNormal)]],
-    html: ledgerTable(led, { debitNormal }),
+    html: ledgerTable(led, { debitNormal, ...opts }),
     csv: [['Date', 'Ref', 'Type', 'Details', 'Debit', 'Credit', 'Balance'], ['', '', '', 'Opening', '', '', led.opening],
       ...led.rows.map((e) => [e.date, e.refNo, REF_LABELS[e.refType] || e.refType, e.memo, e.debit, e.credit, e.running]), ['', '', '', 'Closing', led.debit, led.credit, led.closing]],
     title,
@@ -181,11 +181,11 @@ export const REPORTS = {
   },
   'customer-ledger': {
     title: 'Customer ledger', icon: 'person-lines-fill', group: 'Parties', filters: ['range', 'customer*'],
-    run: async ({ from, to, customer }) => ledgerReport('C:' + customer, from, to, true, Catalog.party('customers', customer)?.name),
+    run: async ({ from, to, customer }) => ledgerReport('C:' + customer, from, to, true, Catalog.party('customers', customer)?.name, { payments: false }),
   },
   'supplier-ledger': {
     title: 'Supplier ledger', icon: 'truck', group: 'Parties', perm: 'purchase.manage', filters: ['range', 'supplier*'],
-    run: async ({ from, to, supplier }) => ledgerReport('S:' + supplier, from, to, false, Catalog.party('suppliers', supplier)?.name),
+    run: async ({ from, to, supplier }) => ledgerReport('S:' + supplier, from, to, false, Catalog.party('suppliers', supplier)?.name, { payments: false }),
   },
   receivables: {
     title: 'Receivables', icon: 'person-down', group: 'Parties', filters: ['asof'],
@@ -360,6 +360,7 @@ async function renderReport(el, key) {
     } catch (e) { $el.find('.rep-out').html(UI.errorState(e)); }
   };
   const period = () => (fl.includes('range') ? `${fmtDate(f.from)} – ${fmtDate(f.to)}` : fmtDate(f.date));
+  bindLedgerDetails($el);
   $el.on('submit', '.rep-filters', (e) => { e.preventDefault(); run(); });
   $el.on('change', '.rep-filters select, .rep-filters input[type=checkbox]', run);
   const toggleGroup = ($tr, open) => { $tr.attr('aria-expanded', String(open)); $el.find(`tr.grp-child[data-g="${$tr.data('g')}"]`).toggleClass('d-none', !open); };

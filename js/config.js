@@ -5,7 +5,7 @@ export const CONFIG = {
   // one origin (one IndexedDB / LocalStorage / Cache Storage), so every app must use its own unique APP_ID.
   // Keep this value: changing it would hide the shop's existing data on every device.
   APP_ID: 'disterp',
-  APP_VERSION: '2.9.0',
+  APP_VERSION: '2.10.0',
   SCHEMA_VERSION: 1,
   BACKUP_VERSION: 1,
   // Login API: POST {AUTH_API_BASE}/login. The server does not send CORS headers, so the app must be
