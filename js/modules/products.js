@@ -1,6 +1,6 @@
 // Products & categories.
 import * as UI from '../core/ui.js';
-import { esc, fmtNum, fmtQty, debounce, compressImage, AppError } from '../core/utils.js';
+import { esc, fmtNum, fmtQty, debounce, compressImage, AppError, uuid, clean, lc } from '../core/utils.js';
 import { money, pager } from '../core/views.js';
 import * as Auth from '../services/auth.js';
 import * as Catalog from '../services/catalog.js';
@@ -32,7 +32,7 @@ export async function editProduct(product = null, prefill = {}) {
   const p = { unit: 'pcs', trackStock: true, active: 1, kind: product ? 'other' : 'book', ...prefill, ...(product || {}) };
   let image = p.image || '';
   const cats = Catalog.allCategories();
-  return UI.formModal({
+  const result = await UI.formModal({
     title: product ? 'Edit product' : 'New product', size: 'lg',
     body: `<div class="row g-2">
       <div class="col-12"><div class="kind-picker" role="radiogroup" aria-label="Product type">
@@ -55,6 +55,11 @@ export async function editProduct(product = null, prefill = {}) {
       <div class="col-4 stock-f"><label class="form-label">Opening stock</label><input name="openingStock" class="form-control" inputmode="decimal" value="${p.openingStock ?? ''}"></div>
       <div class="col-4 stock-f"><label class="form-label">Minimum stock</label><input name="minStock" class="form-control" inputmode="decimal" value="${p.minStock ?? ''}"></div>
       <div class="col-4 stock-f"><label class="form-label">Current stock</label><input class="form-control" value="${fmtQty(p.stock || 0)}" disabled></div>
+      ${product ? (p.variant ? `<div class="col-12"><div class="variant-note"><i class="bi bi-diagram-3 me-1"></i>Variation <b>${esc(p.variant)}</b> of <b>${esc(p.groupName)}</b></div></div>` : '') : `<div class="col-12"><div class="variant-box">
+        <div class="fw-semibold small mb-1"><i class="bi bi-diagram-3 me-1"></i>Sizes &amp; colours (optional)</div>
+        <div class="small text-body-secondary mb-2">For uniforms and similar items. This creates one product for every size and colour, each with its own stock and barcode. You set them on the next step.</div>
+        <div class="row g-2"><div class="col-6"><input name="sizes" class="form-control form-control-sm" placeholder="Sizes: S, M, L, XL" aria-label="Sizes"></div>
+        <div class="col-6"><input name="colours" class="form-control form-control-sm" placeholder="Colours: White, Blue" aria-label="Colours"></div></div></div></div>`}
       <div class="col-12"><label class="form-label">Image</label><div class="d-flex align-items-center gap-2">
         <div class="thumb img-prev">${image ? `<img src="${image}" alt="" class="thumb">` : '<i class="bi bi-image"></i>'}</div>
         <input type="file" accept="image/*" class="form-control img-file"><button type="button" class="btn btn-outline-danger btn-img-rm ${image ? '' : 'd-none'}" aria-label="Remove image"><i class="bi bi-x"></i></button></div></div>
@@ -79,11 +84,78 @@ export async function editProduct(product = null, prefill = {}) {
     },
     onSubmit: async (v) => {
       if (v.salePrice === '' && !product) throw new AppError('Enter a sale price.');
+      // With sizes/colours nothing is saved yet: the next step collects each variation's barcode, prices and stock.
+      if (!product && variantCombos(v.sizes, v.colours).length) return { variants: v };
       const saved = await Posting.saveProduct({ ...v, id: product?.id, image, active: product ? v.active : true });
       UI.toast(product ? 'Product updated' : 'Product added');
       return saved;
     },
   });
+  if (result?.variants) return createVariants(result.variants, image);
+  return result;
+}
+
+// "S, M, L" + "White, Blue" -> one entry per size/colour pair. Either list may be empty.
+const splitList = (s) => [...new Set(String(s || '').split(/[,،]/).map((x) => x.trim()).filter(Boolean))];
+function variantCombos(sizes, colours) {
+  const S = splitList(sizes); const C = splitList(colours);
+  if (!S.length && !C.length) return [];
+  const out = [];
+  for (const s of S.length ? S : ['']) for (const c of C.length ? C : ['']) out.push({ label: [s, c].filter(Boolean).join(' / ') });
+  if (out.length > 60) throw new AppError('That makes more than 60 variations. Create them as separate products instead.');
+  return out;
+}
+
+// Step 2 of "Sizes & colours": a row per variation. Each becomes its own product (own stock, barcode, price),
+// linked to its siblings by groupId so sales, purchases, returns and ledgers all work per size and colour.
+async function createVariants(base, image) {
+  const combos = variantCombos(base.sizes, base.colours);
+  const groupId = uuid();
+  const code = (label) => label.replace(/[^\w]+/g, '-').replace(/^-|-$/g, '');
+  const input = (name, value = '', extra = '') => `<input name="${name}" class="form-control form-control-sm" inputmode="decimal" value="${esc(value)}" ${extra}>`;
+  const count = await UI.formModal({
+    title: `Variations of ${base.name}`, size: 'lg', submitLabel: `Create ${combos.length} product${combos.length === 1 ? '' : 's'}`,
+    body: `<p class="small text-body-secondary">Set the barcode, prices and opening stock for each variation. Leave a barcode empty if it has none.</p>
+      <div class="table-responsive"><table class="table table-sm align-middle variant-table mb-0">
+        <thead><tr><th>Variation</th><th>Barcode</th><th>Sale</th><th>Cost</th><th>Stock</th></tr></thead>
+        <tbody>${combos.map((c, i) => `<tr><td class="text-nowrap fw-semibold">${esc(c.label)}</td>
+          <td>${input(`bc_${i}`, '', 'maxlength="60" style="min-width:120px"')}</td>
+          <td>${input(`sp_${i}`, base.salePrice)}</td><td>${input(`pp_${i}`, base.purchasePrice)}</td><td>${input(`os_${i}`, base.openingStock)}</td></tr>`).join('')}</tbody></table></div>`,
+    onSubmit: async (v) => {
+      const items = combos.map((c, i) => ({
+        ...c, barcode: clean(v[`bc_${i}`], 60), sku: clean(base.sku, 60) ? `${clean(base.sku, 60)}-${code(c.label)}` : '',
+        salePrice: v[`sp_${i}`], purchasePrice: v[`pp_${i}`], openingStock: v[`os_${i}`],
+      }));
+      // Check everything up front so a clash doesn't leave some variations created and others not.
+      const used = (field, value) => Catalog.allProducts().some((p) => p[field] && lc(p[field]) === lc(value));
+      const seen = new Set();
+      for (const it of items) {
+        for (const [field, label] of [['barcode', 'Barcode'], ['sku', 'SKU']]) {
+          if (!it[field]) continue;
+          const key = `${field}:${lc(it[field])}`;
+          if (seen.has(key) || used(field, it[field])) throw new AppError(`${label} ${it[field]} is already used.`);
+          seen.add(key);
+        }
+      }
+      let done = 0;
+      try {
+        for (const it of items) {
+          await Posting.saveProduct({
+            name: `${base.name} (${it.label})`, sku: it.sku, barcode: it.barcode, kind: base.kind, author: base.author, publisher: base.publisher,
+            categoryId: base.categoryId, unit: base.unit, purchasePrice: it.purchasePrice, salePrice: it.salePrice, wholesalePrice: base.wholesalePrice,
+            minStock: base.minStock, openingStock: it.openingStock, trackStock: base.trackStock, image, active: true,
+            groupId, groupName: base.name, variant: it.label,
+          });
+          done++;
+        }
+      } catch (err) {
+        throw new AppError(done ? `${done} of ${items.length} were created before this error: ${err.message}` : err.message);
+      }
+      UI.toast(`${done} variation${done === 1 ? '' : 's'} added`);
+      return done;
+    },
+  });
+  return count || 0;
 }
 
 async function manageCategories() {
@@ -129,7 +201,7 @@ async function renderList(el) {
   $el.html(UI.pageHeader('Products', canEdit ? `<button class="btn btn-light btn-sm btn-cats"><i class="bi bi-tags"></i><span class="d-none d-sm-inline"> Categories</span></button><button class="btn btn-primary btn-sm btn-add"><i class="bi bi-plus-lg"></i> Add</button>` : '') + `
     <div class="filters">
       <div class="input-group flex-grow-2"><input type="search" class="form-control q" placeholder="Search name, SKU, barcode…"><button class="btn btn-outline-secondary btn-scan" aria-label="Scan"><i class="bi bi-upc-scan"></i></button></div>
-      <select class="form-select f-kind"><option value="">All types</option>${Object.entries(Posting.PRODUCT_KINDS).map(([k, l]) => `<option value="${k}">${l}s</option>`).join('')}</select>
+      <select class="form-select f-kind"><option value="">All types</option>${Object.entries({ book: 'Books', stationery: 'Stationery', other: 'Other items' }).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
       <select class="form-select f-cat"><option value="">All categories</option>${UI.options(Catalog.allCategories(), '')}</select>
       <select class="form-select f-status"><option value="active">Active</option><option value="low">Low stock</option><option value="out">Out of stock</option><option value="inactive">Inactive</option><option value="all">All</option></select>
     </div>
@@ -182,6 +254,7 @@ async function productActions(p, redraw) {
   const m = UI.modal({ title: p.name, fullscreenMobile: false,
     body: `<div class="row small mb-3">
         ${p.author || p.publisher ? `<div class="col-12 mb-2 text-body-secondary">${[p.author && `by <b class="text-body">${esc(p.author)}</b>`, p.publisher && esc(p.publisher)].filter(Boolean).join(' · ')}</div>` : ''}
+        ${p.variant ? `<div class="col-12 mb-2 text-body-secondary"><i class="bi bi-diagram-3 me-1"></i>Variation <b class="text-body">${esc(p.variant)}</b> of ${esc(p.groupName)}</div>` : ''}
         <div class="col-6">Type: <b>${esc(Posting.PRODUCT_KINDS[p.kind] || 'Other')}</b></div><div class="col-6">${p.barcode ? `Barcode / ISBN: <b>${esc(p.barcode)}</b>` : ''}</div>
         <div class="col-6">Sale: <b>${money(p.salePrice)}</b></div><div class="col-6">Wholesale: <b>${money(p.wholesalePrice)}</b></div>
         <div class="col-6">Cost: <b>${money(p.purchasePrice)}</b></div><div class="col-6">Stock: <b>${p.trackStock === false ? 'n/a' : fmtQty(p.stock) + ' ' + esc(p.unit)}</b></div>

@@ -581,6 +581,8 @@ export async function saveProduct(data) {
     const kind = Object.hasOwn(PRODUCT_KINDS, data.kind) ? data.kind : 'other';
     const p = { ...(old || { createdAt: now, stock: 0 }), id, name, nameLc: lc(name), sku, barcode, kind,
       author: clean(data.author, 120), publisher: clean(data.publisher, 120), categoryId: data.categoryId || '', unit: clean(data.unit, 20) || 'pcs',
+      // Variations (e.g. uniform sizes/colours) are separate products sharing a groupId; edits keep the link.
+      groupId: data.groupId ?? old?.groupId ?? '', groupName: clean(data.groupName ?? old?.groupName, 150), variant: clean(data.variant ?? old?.variant, 60),
       purchasePrice, salePrice, wholesalePrice, minStock: round3(num(data.minStock)), openingStock: trackStock ? openingStock : 0, trackStock,
       image: data.image === undefined ? (old?.image || '') : data.image, active: data.active === false ? 0 : 1, updatedAt: now };
     const openRef = 'open:' + id;

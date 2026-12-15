@@ -470,3 +470,10 @@ button.list-row { width: 100%; background: none; border-left: 0; border-right: 0
 .product-grid > .product-tile { animation: tileIn .3s var(--ease) both; }
 .product-grid > .product-tile:nth-child(3n+2) { animation-delay: .03s; }
 .product-grid > .product-tile:nth-child(3n) { animation-delay: .06s; }
+
+/* Product variations (sizes & colours) */
+.variant-box { padding: 12px; border-radius: 12px; border: 1.5px dashed color-mix(in srgb, var(--bs-primary) 40%, transparent); background: var(--brand-soft); }
+.variant-note { padding: 8px 12px; border-radius: 10px; background: var(--brand-soft); color: var(--bs-primary); font-size: .85rem; }
+.variant-table th { font-size: .72rem; text-transform: uppercase; letter-spacing: .04em; color: var(--bs-secondary-color); white-space: nowrap; }
+.variant-table td { padding-left: 3px; padding-right: 3px; }
+.variant-table tbody tr { animation: fadeUp .3s var(--ease) both; }
