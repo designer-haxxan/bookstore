@@ -522,3 +522,11 @@ a.vcell { display: block; text-align: center; text-decoration: none; }
 
 /* Cart lines: let long names wrap to two lines so the variation (size / colour) stays readable */
 .cart-line .name { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.2; }
+
+/* Return dialog: one block per item with variations */
+.ret-group { padding: 10px 12px; border: 1px solid var(--bs-border-color-translucent); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-sm); }
+.ret-group .qcell input { min-width: 54px; }
+
+/* Page sections animate in (each becomes its own layer), so a later section could paint over the header's dropdown
+   (document actions: Edit / Return items / Void). Keep the header above the sections that follow it. */
+.page-header { position: relative; z-index: 3; }
