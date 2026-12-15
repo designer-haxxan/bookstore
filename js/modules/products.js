@@ -195,6 +195,73 @@ async function manageCategories() {
   await m.closed;
 }
 
+// All variations of one item, in the order they were created (so sizes stay S, M, L rather than alphabetical).
+const groupMembers = (groupId) => Catalog.allProducts().filter((p) => p.groupId === groupId).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+const isLow = (p) => p.trackStock !== false && p.stock <= (p.minStock || 0);
+
+function groupSummary(groupId, sample) {
+  const all = groupMembers(groupId);
+  const live = all.filter((p) => p.active);
+  const prices = live.map((p) => p.salePrice || 0);
+  return {
+    id: groupId, name: sample.groupName || sample.name, kind: sample.kind, image: sample.image, count: all.length, active: live.length,
+    min: Math.min(...prices), max: Math.max(...prices),
+    stock: live.filter((p) => p.trackStock !== false).reduce((s, p) => s + (p.stock || 0), 0),
+    low: live.filter(isLow).length, unit: sample.unit, labels: all.map((p) => p.variant).filter(Boolean).join(', '),
+  };
+}
+
+function groupRow(g) {
+  const price = g.active ? (g.min === g.max ? money(g.min) : `${money(g.min)} – ${fmtNum(g.max)}`) : '—';
+  return `<button class="list-row" data-group="${esc(g.id)}">
+    ${g.image ? `<img class="thumb" src="${g.image}" alt="" loading="lazy">` : UI.avatar(g.name)}
+    <div class="main"><div class="title">${esc(g.name)} ${kindBadge(g.kind)} <span class="var-badge"><i class="bi bi-diagram-3"></i>${g.count}</span></div>
+      <div class="sub">${esc(g.labels || '—')}</div></div>
+    <div class="end"><div class="fw-semibold money">${price}</div>
+      <div class="sub ${g.low ? 'text-danger fw-semibold' : ''}">${fmtQty(g.stock)} ${esc(g.unit)}${g.low ? ` · ${g.low} low` : ''}</div></div>
+    <i class="bi bi-chevron-right text-body-secondary"></i></button>`;
+}
+
+// Stock grid for one item with variations. With "size / colour" labels it is a grid; otherwise a plain list.
+async function groupView(groupId, openProduct) {
+  const members = groupMembers(groupId);
+  if (!members.length) return;
+  const name = members[0].groupName || members[0].name;
+  const parts = members.map((p) => String(p.variant || '').split(' / '));
+  const grid = parts.every((x) => x.length === 2) && new Set(parts.map((x) => x.join('|'))).size === members.length;
+  const live = members.filter((p) => p.active);
+  const prices = live.map((p) => p.salePrice || 0);
+  const totalStock = live.filter((p) => p.trackStock !== false).reduce((s, p) => s + (p.stock || 0), 0);
+  const cell = (p) => `<button class="vcell ${isLow(p) ? 'low' : ''} ${p.active ? '' : 'off'}" data-id="${esc(p.id)}" title="${esc(p.name)}">
+    ${p.trackStock === false ? '–' : fmtQty(p.stock)}<small>${fmtNum(p.salePrice)}</small></button>`;
+  let body;
+  if (grid) {
+    const rowsKeys = [...new Set(parts.map((x) => x[0]))]; const colKeys = [...new Set(parts.map((x) => x[1]))];
+    const at = (r, c) => members[parts.findIndex((x) => x[0] === r && x[1] === c)];
+    body = `<div class="table-responsive"><table class="vmatrix"><thead><tr><th></th>${colKeys.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+      <tbody>${rowsKeys.map((r) => `<tr><th class="rowh">${esc(r)}</th>${colKeys.map((c) => { const p = at(r, c); return `<td>${p ? cell(p) : '<span class="text-body-secondary">–</span>'}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
+      <div class="small text-body-secondary mt-2">Each box shows stock, with the sale price underneath. Tap one to edit, adjust stock or see its ledger.</div>`;
+  } else {
+    body = `<div class="list-card">${members.map((p) => `<button class="list-row" data-id="${esc(p.id)}">
+      <div class="main"><div class="title">${esc(p.variant || p.name)} ${p.active ? '' : '<span class="badge text-bg-secondary">Inactive</span>'}</div><div class="sub">${esc([p.sku, p.barcode].filter(Boolean).join(' · ') || '—')}</div></div>
+      <div class="end"><div class="fw-semibold money">${money(p.salePrice)}</div><div class="sub ${isLow(p) ? 'text-danger fw-semibold' : ''}">${p.trackStock === false ? 'service' : `${fmtQty(p.stock)} ${esc(p.unit)}`}</div></div></button>`).join('')}</div>`;
+  }
+  const m = UI.modal({
+    title: name, size: 'lg',
+    body: `<div class="d-flex flex-wrap gap-3 small mb-3">
+        <div>Variations <b>${members.length}</b></div>
+        <div>Total stock <b>${fmtQty(totalStock)} ${esc(members[0].unit)}</b></div>
+        <div>Price <b>${live.length ? (Math.min(...prices) === Math.max(...prices) ? money(prices[0]) : `${money(Math.min(...prices))} – ${fmtNum(Math.max(...prices))}`) : '—'}</b></div>
+        ${members.filter(isLow).length ? `<div class="text-danger fw-semibold">${members.filter(isLow).length} low or out</div>` : ''}</div>${body}`,
+  });
+  m.$el.on('click', '[data-id]', async function () {
+    const p = Catalog.product(this.dataset.id);
+    m.close(); await m.closed;
+    openProduct(p);
+  });
+  await m.closed;
+}
+
 async function renderList(el) {
   const $el = $(el).off();
   const canEdit = Auth.can('product.edit');
@@ -221,8 +288,18 @@ async function renderList(el) {
       if (f === 'out') return p.trackStock !== false && p.stock <= 0;
       return true;
     });
-    $el.find('.summary').text(`${list.length} product(s)`);
-    pager($el.find('.list'), list, (p) => {
+    // Variations of one item (e.g. every size and colour of a shirt) collapse into a single row.
+    const rows = []; const seenGroups = new Set();
+    for (const p of list) {
+      if (!p.groupId) { rows.push(p); continue; }
+      if (seenGroups.has(p.groupId)) continue;
+      seenGroups.add(p.groupId);
+      rows.push({ group: groupSummary(p.groupId, p) });
+    }
+    $el.find('.summary').text(`${rows.length} item(s)${seenGroups.size ? ` · ${seenGroups.size} with variations` : ''}`);
+    pager($el.find('.list'), rows, (row) => {
+      if (row.group) return groupRow(row.group);
+      const p = row;
       const low = p.trackStock !== false && p.stock <= (p.minStock || 0);
       return `<button class="list-row" data-id="${esc(p.id)}">
         ${p.image ? `<img class="thumb" src="${p.image}" alt="" loading="lazy">` : UI.avatar(p.name)}
@@ -243,11 +320,12 @@ async function renderList(el) {
     if (p) { $el.find('.q').val(code); draw(); } else if (canEdit && await UI.confirmDialog(`No product with barcode ${code}. Add a new product?`)) { if (await editProduct(null, { barcode: code })) draw(); }
     else UI.toast('No product found', 'warning');
   });
-  $el.on('click', '.list-row[data-id]', async function () {
-    const p = Catalog.product(this.dataset.id);
+  const openProduct = (p) => {
     if (!canEdit) { location.hash = `#/stock/${encodeURIComponent(p.id)}`; return; }
     productActions(p, draw);
-  });
+  };
+  $el.on('click', '.list-row[data-id]', function () { openProduct(Catalog.product(this.dataset.id)); });
+  $el.on('click', '.list-row[data-group]', function () { groupView(this.dataset.group, openProduct); });
 }
 
 async function productActions(p, redraw) {
