@@ -267,6 +267,46 @@ async function addToGroup(groupId) {
   return createVariants(base, tpl.image || '', { groupId, combos: picked.combos, title: `Add to ${name}` });
 }
 
+// Removes whole sizes and/or colours from a group (every variation that has them). A variation with no sales,
+// purchases or stock movements is deleted; one with history is kept as inactive, the same rule as deleting a product.
+async function removeFromGroup(groupId) {
+  const members = groupMembers(groupId);
+  if (!members.length) return 0;
+  const parts = members.map((p) => String(p.variant || '').split(' / '));
+  const grid = parts.every((x) => x.length === 2);
+  const uniq = (i) => [...new Map(parts.map((x) => [lc(x[i]), x[i]])).values()];
+  const options = (grid
+    ? [...uniq(0).map((v) => ({ title: v, note: 'size', test: (x) => lc(x[0]) === lc(v) })), ...uniq(1).map((v) => ({ title: v, note: 'colour', test: (x) => lc(x[1]) === lc(v) }))]
+    : members.map((p, i) => ({ title: p.variant || p.name, note: '', test: (_x, j) => j === i }))
+  ).map((o) => ({ ...o, items: members.filter((p, j) => o.test(parts[j], j)) }))
+    .filter((o) => o.items.some((p) => p.active)); // nothing left to remove if all are already inactive
+  if (!options.length) { UI.toast('Every variation here is already inactive', 'warning'); return 0; }
+  const stockOf = (items) => items.filter((p) => p.active && p.trackStock !== false).reduce((s, p) => s + (p.stock || 0), 0);
+  const unit = members[0].unit;
+  const picked = await UI.formModal({
+    title: `Remove from ${members[0].groupName || members[0].name}`, submitLabel: 'Remove selected', submitClass: 'btn-danger',
+    body: `<p class="small text-body-secondary">${grid ? 'Pick sizes or colours to remove. Every variation with that size or colour goes.' : 'Pick the variations to remove.'}</p>
+      <div class="rm-list">${options.map((o, i) => `<label class="rm-option"><input type="checkbox" name="o${i}"><span class="rm-main"><b>${esc(o.title)}</b>${o.note ? ` <span class="text-body-secondary">${o.note}</span>` : ''}</span>
+        <span class="rm-sub">${o.items.filter((p) => p.active).length} variation${o.items.filter((p) => p.active).length === 1 ? '' : 's'} · ${fmtQty(stockOf(o.items))} ${esc(unit)}</span></label>`).join('')}</div>`,
+    onSubmit: async (v) => {
+      const chosen = options.filter((_o, i) => v[`o${i}`]);
+      if (!chosen.length) throw new AppError('Tick at least one to remove.');
+      return { items: [...new Map(chosen.flatMap((o) => o.items).map((p) => [p.id, p])).values()], names: chosen.map((o) => o.title) };
+    },
+  });
+  if (!picked) return 0;
+  const stock = stockOf(picked.items);
+  const ok = await UI.confirmDialog(`Remove ${picked.names.join(', ')} (${picked.items.length} variation${picked.items.length === 1 ? '' : 's'})? ${stock ? `Up to ${fmtQty(stock)} ${unit} of recorded stock may go with them. ` : ''}Variations that have sales or purchases are kept as inactive instead of being deleted.`, { title: 'Remove variations', okLabel: 'Remove', okClass: 'btn-danger' });
+  if (!ok) return 0;
+  let deleted = 0; let kept = 0; let failed = 0; let lastErr = null;
+  for (const p of picked.items) {
+    try { (await Posting.deleteProduct(p.id)) === 'deleted' ? deleted++ : kept++; } catch (e) { failed++; lastErr = e; }
+  }
+  if (failed) UI.toastError(new AppError(`${failed} could not be removed: ${lastErr.message}`));
+  if (deleted || kept) UI.toast(`${deleted} removed${kept ? `, ${kept} kept as inactive (has history)` : ''}`);
+  return deleted + kept;
+}
+
 async function groupView(groupId, openProduct, redraw, canEdit) {
   const members = groupMembers(groupId);
   if (!members.length) return;
@@ -292,7 +332,8 @@ async function groupView(groupId, openProduct, redraw, canEdit) {
   }
   const m = UI.modal({
     title: name, size: 'lg',
-    footer: canEdit ? '<button class="btn btn-primary btn-add-var"><i class="bi bi-plus-lg me-1"></i>Add size or colour</button>' : null,
+    footer: canEdit ? (Auth.can('product.delete') ? '<button class="btn btn-outline-danger me-auto btn-remove-var"><i class="bi bi-dash-lg me-1"></i>Remove size or colour</button>' : '')
+      + '<button class="btn btn-primary btn-add-var"><i class="bi bi-plus-lg me-1"></i>Add size or colour</button>' : null,
     body: `<div class="d-flex flex-wrap gap-3 small mb-3">
         <div>Variations <b>${members.length}</b></div>
         <div>Total stock <b>${fmtQty(totalStock)} ${esc(members[0].unit)}</b></div>
@@ -308,6 +349,11 @@ async function groupView(groupId, openProduct, redraw, canEdit) {
     m.close(); await m.closed;
     if (await addToGroup(groupId)) redraw();
     groupView(groupId, openProduct, redraw, canEdit); // reopen so the new boxes are visible
+  });
+  m.$el.on('click', '.btn-remove-var', async () => {
+    m.close(); await m.closed;
+    if (await removeFromGroup(groupId)) redraw();
+    groupView(groupId, openProduct, redraw, canEdit); // reopens only if the group still has variations
   });
   await m.closed;
 }
