@@ -120,6 +120,7 @@ When you change any file, bump `VERSION` in `service-worker.js`. Installed apps 
   { "format", "backupVersion", "appVersion", "schemaVersion", "createdAt", "createdBy", "counts", "checksum", "settings", "data": { ... } }
   ```
   `data` holds every collection. `checksum` is a SHA-256 of the data. No credentials are included.
+- **Products in the restore preview**: after a backup file is validated, the preview groups its products by item, with the variations of one item (sizes / colours) under it, and tags each one against this device using the same rule as *Merge*: *new* (will be added), *newer in backup* (will be updated), *same* / *newer here* (kept as they are) and *only on this device* (kept by Merge, **deleted by Replace**, with a warning). The *Export backup* card says how many products, items and variations a new backup will contain.
 - **Import** validates everything before any data changes:
   - JSON structure
   - format and backup/schema versions

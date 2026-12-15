@@ -4,6 +4,7 @@ import { esc, fmtDateTime, downloadFile } from '../core/utils.js';
 import { pref } from '../core/settings.js';
 import * as Auth from '../services/auth.js';
 import * as Backup from '../services/backup.js';
+import * as Catalog from '../services/catalog.js';
 
 const $ = window.jQuery;
 
@@ -20,6 +21,39 @@ const LABELS = {
   purchases: 'Purchases', purchaseItems: 'Purchase items', saleReturns: 'Sale returns', purchaseReturns: 'Purchase returns', vouchers: 'Payments / vouchers',
   entries: 'Ledger entries', stockMoves: 'Stock movements', adjustments: 'Stock adjustments', holds: 'Held sales', auditLog: 'Activity log', meta: 'Counters / metadata',
 };
+
+// What this backup would do to each product, with variations grouped under their item.
+const STATUS = {
+  new: ['New', 'text-bg-success'], newer: ['Newer in backup', 'text-bg-primary'], same: ['Same', 'text-bg-light border'],
+  older: ['Newer here', 'text-bg-secondary'], local: ['Only on this device', 'text-bg-warning'],
+};
+const badge = (s) => `<span class="badge ${STATUS[s][1]}">${STATUS[s][0]}</span>`;
+const chips = (counts) => Object.keys(STATUS).filter((s) => counts[s]).map((s) => `<span class="badge ${STATUS[s][1]}">${counts[s]} ${STATUS[s][0].toLowerCase()}</span>`).join(' ');
+
+function compareHTML(units) {
+  const total = {}; let variations = 0; let items = 0;
+  for (const u of units) {
+    for (const [s, n] of Object.entries(u.counts)) total[s] = (total[s] || 0) + n;
+    if (u.rows.some((r) => r.status !== 'local')) items++;
+    variations += u.rows.filter((r) => u.group && r.status !== 'local').length;
+  }
+  const groups = units.filter((u) => u.group);
+  const singles = units.filter((u) => !u.group);
+  const groupHTML = groups.map((u) => `<details class="cmp-item"><summary><i class="bi bi-chevron-down grp-chev"></i><span class="fw-semibold">${esc(u.name)}</span> <span class="var-badge"><i class="bi bi-diagram-3"></i>${u.rows.length}</span>
+      <span class="ms-auto d-flex flex-wrap gap-1 justify-content-end">${chips(u.counts)}</span></summary>
+      <div class="cmp-rows">${u.rows.map((r) => `<div class="d-flex justify-content-between align-items-center py-1"><span>${esc(r.p.variant || r.p.name)}</span>${badge(r.status)}</div>`).join('')}</div></details>`).join('');
+  const singleCounts = {};
+  for (const u of singles) for (const [s, n] of Object.entries(u.counts)) singleCounts[s] = (singleCounts[s] || 0) + n;
+  const singleHTML = singles.length ? `<details class="cmp-item"><summary><i class="bi bi-chevron-down grp-chev"></i><span class="fw-semibold">Other products</span> <span class="text-body-secondary small">${singles.length}</span>
+      <span class="ms-auto d-flex flex-wrap gap-1 justify-content-end">${chips(singleCounts)}</span></summary>
+      <div class="cmp-rows">${singles.slice(0, 150).map((u) => `<div class="d-flex justify-content-between align-items-center py-1"><span>${esc(u.name)}</span>${badge(u.rows[0].status)}</div>`).join('')}${singles.length > 150 ? `<div class="small text-body-secondary py-1">…and ${singles.length - 150} more</div>` : ''}</div></details>` : '';
+  const only = total.local || 0;
+  return `<div class="mb-3"><div class="fw-semibold small mb-1"><i class="bi bi-box-seam me-1"></i>Products in this backup compared with this device</div>
+    <div class="small text-body-secondary mb-2">${items} item${items === 1 ? '' : 's'}${groups.length ? ` · ${groups.length} with variations (${variations} sizes/colours)` : ''}. ${chips(total)}</div>
+    <div class="list-card cmp-list">${groupHTML}${singleHTML}</div>
+    <div class="form-text">Merge adds <b>new</b> products and updates those <b>newer in backup</b>; the others are kept as they are. Replace loads the backup exactly as it is.</div>
+    ${only ? `<div class="alert alert-warning py-2 small mt-2 mb-0"><i class="bi bi-exclamation-triangle me-1"></i><b>Replace would delete ${only} product${only === 1 ? '' : 's'}</b> that ${only === 1 ? 'exists' : 'exist'} only on this device (marked “only on this device”). Merge keeps them.</div>` : ''}</div>`;
+}
 
 // Offer to import data from the old shared database (see services/backup.js).
 async function showLegacy($box) {
@@ -61,7 +95,8 @@ export default {
         <div class="col-lg-6"><div class="card h-100"><div class="card-body">
           <h2 class="h6"><i class="bi bi-cloud-arrow-down me-2"></i>Export backup</h2>
           <p class="small text-body-secondary">Downloads a complete JSON backup of all POS data on this device: products, customers, suppliers, accounts, sales, purchases, returns, payments, stock movements, ledger and settings. Passwords and login credentials are <b>never</b> included.</p>
-          <div class="small mb-3">Last backup on this device: <b>${last ? fmtDateTime(last) : 'never'}</b></div>
+          <div class="small mb-1">Last backup on this device: <b>${last ? fmtDateTime(last) : 'never'}</b></div>
+          ${(() => { const o = Backup.productOverview(Catalog.allProducts()); return `<div class="small text-body-secondary mb-3">Includes ${o.products} product${o.products === 1 ? '' : 's'}: ${o.items} item${o.items === 1 ? '' : 's'}${o.groups ? `, ${o.groups} with variations (${o.variations} sizes/colours)` : ''}.</div>`; })()}
           <button class="btn btn-primary btn-export"><i class="bi bi-download me-1"></i>Download backup</button>
         </div></div></div>
         <div class="col-lg-6"><div class="card h-100"><div class="card-body">
@@ -92,8 +127,9 @@ export default {
         const ok = v.ok && sumOk !== false;
         $p.html(`<div class="alert ${ok ? 'alert-success' : 'alert-danger'} py-2 small">${ok ? '<i class="bi bi-check-circle me-1"></i>Backup is valid.' : '<i class="bi bi-x-octagon me-1"></i>This backup cannot be restored.'}
             ${v.errors.map((e) => `<div>• ${esc(e)}</div>`).join('')}${v.warnings.map((w) => `<div class="text-warning-emphasis">• ${esc(w)}</div>`).join('')}</div>
+          ${ok && parsed.data?.products ? compareHTML(Backup.compareProducts(parsed.data.products)) : ''}
           ${v.counts ? `<div class="small mb-2">Created: <b>${esc(fmtDateTime(v.createdAt))}</b> · App ${esc(v.appVersion || '?')}${v.createdBy ? ` · by ${esc(v.createdBy.name)}` : ''}${sumOk ? ' · checksum verified' : ''}</div>
-          <div class="list-card mb-3 small">${Object.entries(v.counts).filter(([, n]) => n).map(([k, n]) => `<div class="list-row py-1"><div class="main">${esc(LABELS[k] || k)}</div><div class="end">${n}</div></div>`).join('')}</div>` : ''}
+          <div class="list-card mb-3 small">${Object.entries(v.counts).filter(([, n]) => n).map(([k, n]) => `<div class="list-row py-1"><div class="main">${esc(LABELS[k] || k)}</div><div class="end">${n}${k === 'products' && parsed.data?.products ? (() => { const o = Backup.productOverview(parsed.data.products); return o.variations ? ` <span class="text-body-secondary">(${o.items} items · ${o.variations} variations)</span>` : ''; })() : ''}</div></div>`).join('')}</div>` : ''}
           ${ok ? `<div class="form-check mb-2"><input class="form-check-input" type="checkbox" id="safety" checked><label class="form-check-label small" for="safety">Download a backup of the current data first (recommended)</label></div>
           <div class="d-grid gap-2">
             <button class="btn btn-outline-primary btn-merge"><i class="bi bi-intersect me-1"></i>Merge into local data</button>

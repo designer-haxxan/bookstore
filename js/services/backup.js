@@ -103,6 +103,36 @@ async function ensureSystemAccounts(t) {
 
 const stamp = (r) => r.updatedAt || r.voidedAt || r.createdAt || '';
 
+// Items vs variations in a list of products: variations of one item (sizes / colours) share a groupId.
+export function productOverview(list) {
+  const groups = new Set(list.filter((p) => p.groupId).map((p) => p.groupId));
+  return { products: list.length, variations: list.filter((p) => p.groupId).length, groups: groups.size, items: new Set(list.map((p) => p.groupId || p.id)).size };
+}
+
+// Compares the products of a backup with this device's, with variations grouped under their item. Statuses follow
+// restore()'s merge rule: new (added), newer (backup is newer: updated), same / older (kept as they are), and local
+// (only on this device: kept by Merge, deleted by Replace).
+export function compareProducts(backupProducts) {
+  const local = new Map(Catalog.allProducts().map((p) => [p.id, p]));
+  const inBackup = new Set(backupProducts.map((p) => p.id));
+  const status = (b) => {
+    const l = local.get(b.id);
+    if (!l) return 'new';
+    const sb = stamp(b); const sl = stamp(l);
+    return sb > sl ? 'newer' : sb === sl ? 'same' : 'older';
+  };
+  const rows = [...backupProducts.map((p) => ({ p, status: status(p) })), ...[...local.values()].filter((p) => !inBackup.has(p.id)).map((p) => ({ p, status: 'local' }))];
+  const units = new Map();
+  for (const r of rows) {
+    const key = r.p.groupId || r.p.id;
+    let u = units.get(key);
+    if (!u) { u = { key, group: !!r.p.groupId, name: r.p.groupName || r.p.name || '?', rows: [], counts: {} }; units.set(key, u); }
+    u.rows.push(r); u.counts[r.status] = (u.counts[r.status] || 0) + 1;
+  }
+  for (const u of units.values()) u.rows.sort((a, b) => String(a.p.createdAt).localeCompare(String(b.p.createdAt))); // creation order: S, M, L
+  return [...units.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export async function restore(obj, mode, { includeSettings = true } = {}) {
   Auth.require('backup.restore');
   const v = validateBackup(obj);

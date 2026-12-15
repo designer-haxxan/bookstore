@@ -549,3 +549,12 @@ tr.led-detail > td { background: var(--bs-tertiary-bg); padding: 6px 12px 10px !
 tr.led-detail table { --bs-table-bg: transparent; }
 /* On a narrow screen the ledger table scrolls sideways; keep the expanded items inside the visible part. */
 .led-detail-box { position: sticky; left: 0; width: min(100%, calc(100vw - 52px)); overflow-x: auto; }
+
+/* Backup & restore: products compared with this device, variations grouped under their item */
+.cmp-item { border-bottom: 1px solid var(--bs-border-color-translucent); }
+.cmp-item:last-child { border-bottom: 0; }
+.cmp-item > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 9px 12px; cursor: pointer; list-style: none; }
+.cmp-item > summary::-webkit-details-marker { display: none; }
+.cmp-item .grp-chev { color: var(--bs-secondary-color); transition: transform .25s var(--ease); transform: rotate(-90deg); }
+.cmp-item[open] .grp-chev { transform: none; }
+.cmp-rows { padding: 0 12px 10px 34px; font-size: .88rem; }
