@@ -2,7 +2,7 @@
 import * as idb from '../db/idb.js';
 import * as UI from '../core/ui.js';
 import { esc, fmtNum, fmtQty, fmtDate, fmtDateTime, today, monthStart, uuid, num, round3, debounce, AppError } from '../core/utils.js';
-import { money, dateFilter, bindDateFilter, pager } from '../core/views.js';
+import { money, dateFilter, bindDateFilter, pager, variantMatrix } from '../core/views.js';
 import * as Auth from '../services/auth.js';
 import * as Catalog from '../services/catalog.js';
 import * as Posting from '../services/posting.js';
@@ -28,21 +28,61 @@ async function renderCurrent(el) {
   const value = all.reduce((s, p) => s + Math.max(0, p.stock) * (p.purchasePrice || 0), 0);
   const retail = all.reduce((s, p) => s + Math.max(0, p.stock) * (p.salePrice || 0), 0);
   const low = all.filter((p) => p.stock <= (p.minStock || 0)).length;
-  $el.find('.cards').html([['Products', all.length], ['Stock value (cost)', money(value)], ['Retail value', money(retail)], ['Low / out of stock', low]]
+  const items = new Set(all.map((p) => p.groupId || p.id)).size; // variations of one item count once
+  $el.find('.cards').html([['Items', items], ['Stock value (cost)', money(value)], ['Retail value', money(retail)], ['Low / out of stock', low]]
     .map(([l, v]) => `<div class="col-6 col-md-3"><div class="card stat-card"><div class="card-body py-2"><div class="stat-label">${l}</div><div class="fw-bold money">${v}</div></div></div></div>`).join(''));
+  const isLow = (p) => p.stock <= (p.minStock || 0);
+  const statusCls = (stock, min) => (stock <= 0 ? 'text-bg-danger' : stock <= min ? 'text-bg-warning' : 'text-bg-light border');
+  // Variations of one item (e.g. every size and colour of a shirt) collapse into one row that expands into a stock grid.
+  const groupInfo = (id, sample) => {
+    const ms = Catalog.groupMembers(id).filter((p) => p.active && p.trackStock !== false);
+    return { id, ms, name: sample.groupName || sample.name, unit: sample.unit, total: ms.reduce((s, p) => s + p.stock, 0),
+      value: ms.reduce((s, p) => s + Math.max(0, p.stock) * (p.purchasePrice || 0), 0), low: ms.filter(isLow).length, out: ms.filter((p) => p.stock <= 0).length };
+  };
+  const groupRow = (g) => `<button class="list-row grp-row" data-group="${esc(g.id)}" aria-expanded="false">
+    ${UI.avatar(g.name)}
+    <div class="main"><div class="title">${esc(g.name)} <span class="var-badge"><i class="bi bi-diagram-3"></i>${g.ms.length}</span></div>
+      <div class="sub">${g.low ? `<span class="text-danger fw-semibold">${g.low} low or out</span> · ` : ''}value ${fmtNum(g.value)}</div></div>
+    <div class="end"><span class="badge fs-6 ${g.out === g.ms.length ? 'text-bg-danger' : g.low ? 'text-bg-warning' : 'text-bg-light border'}">${fmtQty(g.total)} ${esc(g.unit)}</span></div>
+    <i class="bi bi-chevron-down grp-chev"></i></button>`;
+  const groupPanel = (g) => {
+    const cell = (p) => `<a class="vcell ${isLow(p) ? 'low' : ''}" href="#/stock/${encodeURIComponent(p.id)}" title="${esc(p.name)}: stock ledger">${fmtQty(p.stock)}<small>${p.minStock ? `min ${fmtQty(p.minStock)}` : '&nbsp;'}</small></a>`;
+    const matrix = variantMatrix(g.ms, cell);
+    const body = matrix || `<div class="list-card">${g.ms.map((p) => `<a class="list-row" href="#/stock/${encodeURIComponent(p.id)}">
+      <div class="main"><div class="title">${esc(p.variant || p.name)}</div><div class="sub">Min ${fmtQty(p.minStock || 0)} · value ${fmtNum(Math.max(0, p.stock) * (p.purchasePrice || 0))}</div></div>
+      <div class="end"><span class="badge fs-6 ${statusCls(p.stock, p.minStock || 0)}">${fmtQty(p.stock)} ${esc(p.unit)}</span></div></a>`).join('')}</div>`;
+    return `<div class="grp-panel">${body}<div class="d-flex flex-wrap align-items-center gap-2 mt-2"><span class="small text-body-secondary flex-grow-1">Tap a ${matrix ? 'box' : 'row'} to see its stock ledger.</span>
+      ${canAdj ? `<a class="btn btn-sm btn-primary" href="#/stock/adjust/${encodeURIComponent('group:' + g.id)}"><i class="bi bi-sliders me-1"></i>Count or adjust all</a>` : ''}</div></div>`;
+  };
+  const productRow = (p) => `<a class="list-row" href="#/stock/${encodeURIComponent(p.id)}">
+    <div class="main"><div class="title">${esc(p.name)}</div><div class="sub">Min ${fmtQty(p.minStock || 0)} · value ${fmtNum(Math.max(0, p.stock) * (p.purchasePrice || 0))}</div></div>
+    <div class="end"><span class="badge fs-6 ${statusCls(p.stock, p.minStock || 0)}">${fmtQty(p.stock)} ${esc(p.unit)}</span></div></a>`;
   const draw = () => {
     const q = $el.find('.q').val(); const f = $el.find('.f').val();
     const ids = new Set(Catalog.searchProducts(q, { limit: Infinity }).map((p) => p.id));
-    const list = tracked().filter((p) => ids.has(p.id) && (f === 'all' || (f === 'low' && p.stock <= (p.minStock || 0)) || (f === 'out' && p.stock <= 0) || (f === 'neg' && p.stock < 0)))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    pager($el.find('.list'), list, (p) => `<a class="list-row" href="#/stock/${encodeURIComponent(p.id)}">
-      <div class="main"><div class="title">${esc(p.name)}</div><div class="sub">Min ${fmtQty(p.minStock || 0)} · value ${fmtNum(Math.max(0, p.stock) * (p.purchasePrice || 0))}</div></div>
-      <div class="end"><span class="badge fs-6 ${p.stock <= 0 ? 'text-bg-danger' : p.stock <= (p.minStock || 0) ? 'text-bg-warning' : 'text-bg-light border'}">${fmtQty(p.stock)} ${esc(p.unit)}</span></div></a>`,
-    60, UI.emptyState('No products match', 'boxes'));
+    const matches = tracked().filter((p) => ids.has(p.id) && (f === 'all' || (f === 'low' && p.stock <= (p.minStock || 0)) || (f === 'out' && p.stock <= 0) || (f === 'neg' && p.stock < 0)));
+    const rows = []; const seen = new Set();
+    for (const p of matches) {
+      if (!p.groupId) { rows.push({ p, name: p.name }); continue; }
+      if (seen.has(p.groupId)) continue; // a group shows once if any of its variations match, with all its variations inside
+      seen.add(p.groupId);
+      const g = groupInfo(p.groupId, p);
+      rows.push({ g, name: g.name });
+    }
+    rows.sort((a, b) => a.name.localeCompare(b.name));
+    pager($el.find('.list'), rows, (r) => (r.g ? groupRow(r.g) : productRow(r.p)), 60, UI.emptyState('No products match', 'boxes'));
   };
   draw();
   $el.on('input', '.q', debounce(draw, 150));
   $el.on('change', '.f', draw);
+  // Expand or collapse a group's stock grid. The panel is built on open, so it always shows current stock.
+  $el.on('click', '.grp-row', function () {
+    const $row = $(this); const open = $row.attr('aria-expanded') === 'true';
+    $row.attr('aria-expanded', String(!open)).toggleClass('open', !open);
+    if (open) { $row.next('.grp-panel').remove(); return; }
+    const g = groupInfo(this.dataset.group, Catalog.groupMembers(this.dataset.group)[0] || {});
+    $row.after(groupPanel(g));
+  });
 }
 
 async function renderLedger(el, productId) {
@@ -108,7 +148,10 @@ async function renderAdjust(el, productId) {
     $el.find('.qty').last().trigger('focus');
   };
   drawLines();
-  if (productId) add(Catalog.product(productId));
+  if (productId?.startsWith('group:')) {
+    for (const p of Catalog.groupMembers(productId.slice(6))) if (p.active && p.trackStock !== false) lines.push({ productId: p.id, mode: 'set', qty: String(p.stock) });
+    drawLines();
+  } else if (productId) add(Catalog.product(productId));
   let res = [];
   $el.on('input', '.q', debounce(() => {
     const q = $el.find('.q').val().trim();

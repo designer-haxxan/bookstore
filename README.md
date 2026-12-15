@@ -14,6 +14,7 @@ HTML5 · ES modules · jQuery · Bootstrap 5 · Bootstrap Icons · IndexedDB · 
 - **Customers & suppliers**: contact info, opening balance, ledger/statement (print), payments.
 - **Accounts / cash book**: cash, bank/wallet, income, expense, asset, liability accounts. Receipts, payments and transfers use double-entry ledger entries.
 - **Stock**: current stock, low/out-of-stock, stock ledger per product, adjustments (add/remove/set count) with void.
+- **Stock by variation**: on the *Stock* page the variations of one item are a single row (total stock, low-stock count, value). Tap it to expand a size × colour grid of current stock (tap a box for its ledger). *Count or adjust all* opens one adjustment with every variation prefilled with its current count, so a stock take only needs the changed numbers.
 - **Reports** (print + CSV): daily sales, sales by range, sales/purchase returns, product-wise sales/purchases, customer/supplier ledgers, receivables, payables, cash book, account ledger, daily closing, stock (as of date), profit summary.
 - **Backup & restore**: versioned JSON with checksum, validation preview, replace or merge.
 - **PWA**: installable, works fully offline after the first online login.

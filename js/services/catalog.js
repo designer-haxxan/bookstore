@@ -46,6 +46,8 @@ export const product = (id) => products.get(id);
 export const allProducts = () => [...products.values()];
 export const category = (id) => categories.get(id);
 export const allCategories = () => [...categories.values()].sort((a, b) => a.name.localeCompare(b.name));
+// All variations sharing a groupId, in creation order (so sizes stay S, M, L rather than alphabetical).
+export const groupMembers = (groupId) => [...products.values()].filter((p) => p.groupId === groupId).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
 export const party = (kind, id) => parties[kind].get(id);
 export const allParties = (kind) => [...parties[kind].values()];
 

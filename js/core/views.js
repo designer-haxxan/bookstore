@@ -75,6 +75,17 @@ export function ledgerTable(led, { debitNormal = true, showAccount = false, acco
     </table></div>`;
 }
 
+// Size x colour grid for variations labelled "S / White". cell(p) returns the HTML of one box. Returns null when the
+// labels are not unique two-part pairs, so callers can fall back to a plain list.
+export function variantMatrix(members, cell) {
+  const parts = members.map((p) => String(p.variant || '').split(' / '));
+  if (!members.length || !parts.every((x) => x.length === 2) || new Set(parts.map((x) => x.join('|'))).size !== members.length) return null;
+  const rows = [...new Set(parts.map((x) => x[0]))]; const cols = [...new Set(parts.map((x) => x[1]))];
+  const at = (r, c) => members[parts.findIndex((x) => x[0] === r && x[1] === c)];
+  return `<div class="table-responsive"><table class="vmatrix"><thead><tr><th></th>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map((r) => `<tr><th class="rowh">${esc(r)}</th>${cols.map((c) => { const p = at(r, c); return `<td>${p ? cell(p) : '<span class="text-body-secondary">–</span>'}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+
 // Simple incremental "load more" list rendering (keeps the DOM small).
 export function pager($container, items, rowFn, pageSize = 50, empty = '') {
   let shown = 0;

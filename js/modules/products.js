@@ -1,7 +1,7 @@
 // Products & categories.
 import * as UI from '../core/ui.js';
 import { esc, fmtNum, fmtQty, debounce, compressImage, AppError, uuid, clean, lc } from '../core/utils.js';
-import { money, pager } from '../core/views.js';
+import { money, pager, variantMatrix } from '../core/views.js';
 import * as Auth from '../services/auth.js';
 import * as Catalog from '../services/catalog.js';
 import * as Posting from '../services/posting.js';
@@ -197,7 +197,7 @@ async function manageCategories() {
 }
 
 // All variations of one item, in the order they were created (so sizes stay S, M, L rather than alphabetical).
-const groupMembers = (groupId) => Catalog.allProducts().filter((p) => p.groupId === groupId).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+const groupMembers = Catalog.groupMembers;
 const isLow = (p) => p.trackStock !== false && p.stock <= (p.minStock || 0);
 
 function groupSummary(groupId, sample) {
@@ -311,20 +311,15 @@ async function groupView(groupId, openProduct, redraw, canEdit) {
   const members = groupMembers(groupId);
   if (!members.length) return;
   const name = members[0].groupName || members[0].name;
-  const parts = members.map((p) => String(p.variant || '').split(' / '));
-  const grid = parts.every((x) => x.length === 2) && new Set(parts.map((x) => x.join('|'))).size === members.length;
   const live = members.filter((p) => p.active);
   const prices = live.map((p) => p.salePrice || 0);
   const totalStock = live.filter((p) => p.trackStock !== false).reduce((s, p) => s + (p.stock || 0), 0);
   const cell = (p) => `<button class="vcell ${isLow(p) ? 'low' : ''} ${p.active ? '' : 'off'}" data-id="${esc(p.id)}" title="${esc(p.name)}">
     ${p.trackStock === false ? '–' : fmtQty(p.stock)}<small>${fmtNum(p.salePrice)}</small></button>`;
+  const matrix = variantMatrix(members, cell);
   let body;
-  if (grid) {
-    const rowsKeys = [...new Set(parts.map((x) => x[0]))]; const colKeys = [...new Set(parts.map((x) => x[1]))];
-    const at = (r, c) => members[parts.findIndex((x) => x[0] === r && x[1] === c)];
-    body = `<div class="table-responsive"><table class="vmatrix"><thead><tr><th></th>${colKeys.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
-      <tbody>${rowsKeys.map((r) => `<tr><th class="rowh">${esc(r)}</th>${colKeys.map((c) => { const p = at(r, c); return `<td>${p ? cell(p) : '<span class="text-body-secondary">–</span>'}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
-      <div class="small text-body-secondary mt-2">Each box shows stock, with the sale price underneath. Tap one to edit, adjust stock or see its ledger.</div>`;
+  if (matrix) {
+    body = `${matrix}<div class="small text-body-secondary mt-2">Each box shows stock, with the sale price underneath. Tap one to edit, adjust stock or see its ledger.</div>`;
   } else {
     body = `<div class="list-card">${members.map((p) => `<button class="list-row" data-id="${esc(p.id)}">
       <div class="main"><div class="title">${esc(p.variant || p.name)} ${p.active ? '' : '<span class="badge text-bg-secondary">Inactive</span>'}</div><div class="sub">${esc([p.sku, p.barcode].filter(Boolean).join(' · ') || '—')}</div></div>
