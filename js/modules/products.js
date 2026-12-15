@@ -108,13 +108,14 @@ function variantCombos(sizes, colours) {
 
 // Step 2 of "Sizes & colours": a row per variation. Each becomes its own product (own stock, barcode, price),
 // linked to its siblings by groupId so sales, purchases, returns and ledgers all work per size and colour.
-async function createVariants(base, image) {
-  const combos = variantCombos(base.sizes, base.colours);
-  const groupId = uuid();
+// opts: { groupId, combos, title } to add to an existing group instead of starting a new one.
+async function createVariants(base, image, opts = {}) {
+  const combos = opts.combos || variantCombos(base.sizes, base.colours);
+  const groupId = opts.groupId || uuid();
   const code = (label) => label.replace(/[^\w]+/g, '-').replace(/^-|-$/g, '');
   const input = (name, value = '', extra = '') => `<input name="${name}" class="form-control form-control-sm" inputmode="decimal" value="${esc(value)}" ${extra}>`;
   const count = await UI.formModal({
-    title: `Variations of ${base.name}`, size: 'lg', submitLabel: `Create ${combos.length} product${combos.length === 1 ? '' : 's'}`,
+    title: opts.title || `Variations of ${base.name}`, size: 'lg', submitLabel: `Create ${combos.length} product${combos.length === 1 ? '' : 's'}`,
     body: `<p class="small text-body-secondary">Set the barcode, prices and opening stock for each variation. Leave a barcode empty if it has none.</p>
       <div class="table-responsive"><table class="table table-sm align-middle variant-table mb-0">
         <thead><tr><th>Variation</th><th>Barcode</th><th>Sale</th><th>Cost</th><th>Stock</th></tr></thead>
@@ -223,7 +224,50 @@ function groupRow(g) {
 }
 
 // Stock grid for one item with variations. With "size / colour" labels it is a grid; otherwise a plain list.
-async function groupView(groupId, openProduct) {
+// Adds sizes/colours to an existing group. In a size x colour group the grid is kept complete: a new size is
+// created in every existing colour and a new colour in every existing size. Combinations that exist are skipped.
+async function addToGroup(groupId) {
+  const members = groupMembers(groupId);
+  if (!members.length) return 0;
+  const name = members[0].groupName || members[0].name;
+  const parts = members.map((p) => String(p.variant || '').split(' / '));
+  const grid = parts.every((x) => x.length === 2);
+  const have = new Set(members.map((p) => lc(p.variant)));
+  const union = (old, add) => { const seen = new Set(old.map(lc)); return [...old, ...add.filter((x) => !seen.has(lc(x)) && seen.add(lc(x)))]; };
+  const first = (i) => [...new Map(parts.map((x) => [lc(x[i]), x[i]])).values()];
+  const tpl = members[members.length - 1]; // the newest variation supplies the default prices
+  const picked = await UI.formModal({
+    title: `Add to ${name}`, submitLabel: 'Next',
+    body: grid
+      ? `<p class="small text-body-secondary">Existing sizes: <b>${esc(first(0).join(', '))}</b><br>Existing colours: <b>${esc(first(1).join(', '))}</b><br>Enter only what is new. A new size is created in every colour, and a new colour in every size.</p>
+         <div class="row g-2"><div class="col-6"><label class="form-label">New sizes</label><input name="sizes" class="form-control" placeholder="e.g. XL, XXL"></div>
+         <div class="col-6"><label class="form-label">New colours</label><input name="colours" class="form-control" placeholder="e.g. Grey"></div></div>`
+      : `<p class="small text-body-secondary">Existing: <b>${esc(members.map((p) => p.variant).filter(Boolean).join(', '))}</b></p>
+         <label class="form-label">New variations</label><input name="list" class="form-control" placeholder="e.g. 34, 36">`,
+    onSubmit: async (v) => {
+      let combos;
+      if (grid) {
+        const S = union(first(0), splitList(v.sizes)); const C = union(first(1), splitList(v.colours));
+        combos = S.flatMap((s) => C.map((c) => ({ label: `${s} / ${c}` }))).filter((c) => !have.has(lc(c.label)));
+      } else combos = splitList(v.list).filter((l) => !have.has(lc(l))).map((label) => ({ label }));
+      if (!combos.length) throw new AppError('Enter at least one new size or colour that is not already in this item.');
+      if (combos.length > 60) throw new AppError('That makes more than 60 variations. Add fewer at a time.');
+      return { combos };
+    },
+  });
+  if (!picked) return 0;
+  // Recover the base SKU from the newest variation ("UNI-SH-M-Blue" -> "UNI-SH") so new SKUs follow the same pattern.
+  const suffix = `-${String(tpl.variant || '').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '')}`;
+  const baseSku = tpl.sku && tpl.sku.endsWith(suffix) ? tpl.sku.slice(0, -suffix.length) : '';
+  const base = {
+    name, sku: baseSku, kind: tpl.kind, author: tpl.author, publisher: tpl.publisher, categoryId: tpl.categoryId, unit: tpl.unit,
+    salePrice: tpl.salePrice, purchasePrice: tpl.purchasePrice, wholesalePrice: tpl.wholesalePrice, minStock: tpl.minStock,
+    openingStock: '', trackStock: tpl.trackStock !== false,
+  };
+  return createVariants(base, tpl.image || '', { groupId, combos: picked.combos, title: `Add to ${name}` });
+}
+
+async function groupView(groupId, openProduct, redraw, canEdit) {
   const members = groupMembers(groupId);
   if (!members.length) return;
   const name = members[0].groupName || members[0].name;
@@ -248,6 +292,7 @@ async function groupView(groupId, openProduct) {
   }
   const m = UI.modal({
     title: name, size: 'lg',
+    footer: canEdit ? '<button class="btn btn-primary btn-add-var"><i class="bi bi-plus-lg me-1"></i>Add size or colour</button>' : null,
     body: `<div class="d-flex flex-wrap gap-3 small mb-3">
         <div>Variations <b>${members.length}</b></div>
         <div>Total stock <b>${fmtQty(totalStock)} ${esc(members[0].unit)}</b></div>
@@ -258,6 +303,11 @@ async function groupView(groupId, openProduct) {
     const p = Catalog.product(this.dataset.id);
     m.close(); await m.closed;
     openProduct(p);
+  });
+  m.$el.on('click', '.btn-add-var', async () => {
+    m.close(); await m.closed;
+    if (await addToGroup(groupId)) redraw();
+    groupView(groupId, openProduct, redraw, canEdit); // reopen so the new boxes are visible
   });
   await m.closed;
 }
@@ -325,7 +375,7 @@ async function renderList(el) {
     productActions(p, draw);
   };
   $el.on('click', '.list-row[data-id]', function () { openProduct(Catalog.product(this.dataset.id)); });
-  $el.on('click', '.list-row[data-group]', function () { groupView(this.dataset.group, openProduct); });
+  $el.on('click', '.list-row[data-group]', function () { groupView(this.dataset.group, openProduct, draw, canEdit); });
 }
 
 async function productActions(p, redraw) {
