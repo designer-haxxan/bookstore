@@ -693,7 +693,7 @@ export async function rebuildStock() {
     for (const p of await t.getAll('products')) {
       if (p.trackStock === false) continue;
       const s = sums[p.id] || 0;
-      if (Math.abs((p.stock || 0) - s) > EPS) { fixed.push({ name: p.name, was: p.stock, now: s }); p.stock = s; await t.put('products', p); ctx.touched.add(p.id); }
+      if (Math.abs((p.stock || 0) - s) > EPS) { fixed.push({ id: p.id, name: p.name, was: p.stock, now: s }); p.stock = s; await t.put('products', p); ctx.touched.add(p.id); }
     }
   });
   await finish(ctx);
@@ -701,13 +701,18 @@ export async function rebuildStock() {
 }
 
 export async function integrityCheck() {
-  const issues = [];
+  const issues = []; const stock = []; // stock: the same mismatches as structured rows, so screens can group variations
   const [entries, products, moves] = await idb.read(['entries', 'products', 'stockMoves'], (t) => Promise.all([t.getAll('entries'), t.getAll('products'), t.getAll('stockMoves')]));
   const byTxn = {};
   for (const e of entries) { const b = byTxn[e.txnId] || (byTxn[e.txnId] = { d: 0, c: 0, ref: e.refNo }); b.d += e.debit; b.c += e.credit; }
   for (const [txn, b] of Object.entries(byTxn)) if (Math.abs(b.d - b.c) > 0.009) issues.push(`Unbalanced ledger for ${b.ref || txn}: Dr ${round2(b.d)} / Cr ${round2(b.c)}`);
   const sums = {};
   for (const m of moves) sums[m.productId] = round3((sums[m.productId] || 0) + m.qty);
-  for (const p of products) if (p.trackStock !== false && Math.abs((p.stock || 0) - (sums[p.id] || 0)) > EPS) issues.push(`Stock mismatch for "${p.name}": cached ${p.stock}, ledger ${sums[p.id] || 0}`);
-  return { issues, checked: { entries: entries.length, products: products.length, stockMoves: moves.length } };
+  for (const p of products) {
+    if (p.trackStock !== false && Math.abs((p.stock || 0) - (sums[p.id] || 0)) > EPS) {
+      issues.push(`Stock mismatch for "${p.name}": cached ${p.stock}, ledger ${sums[p.id] || 0}`);
+      stock.push({ id: p.id, name: p.name, cached: p.stock || 0, ledger: sums[p.id] || 0 });
+    }
+  }
+  return { issues, stock, checked: { entries: entries.length, products: products.length, stockMoves: moves.length } };
 }

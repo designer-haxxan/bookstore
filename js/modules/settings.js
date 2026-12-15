@@ -5,10 +5,35 @@ import { esc, num, fmtDateTime } from '../core/utils.js';
 import { getSettings, saveSettings } from '../core/settings.js';
 import * as Auth from '../services/auth.js';
 import * as Posting from '../services/posting.js';
+import * as Catalog from '../services/catalog.js';
+import * as Backup from '../services/backup.js';
 import * as Printer from '../printer/printer.js';
 import * as Scanner from '../scanner/scanner.js';
 
 const $ = window.jQuery;
+
+// Per-product rows (id, name, ...) grouped by item: variations (sizes / colours) of one item sit together under it.
+// fmt(row) is the text shown for each row; groups start open when the list is short.
+function groupedList(rows, fmt) {
+  const units = new Map();
+  for (const r of rows) {
+    const p = Catalog.product(r.id);
+    const key = p?.groupId || r.id;
+    let u = units.get(key);
+    if (!u) { u = { gid: p?.groupId || '', name: p?.groupName || r.name, rows: [] }; units.set(key, u); }
+    u.rows.push({ r, label: p?.variant || r.name, order: p?.createdAt || '' });
+  }
+  const open = rows.length <= 8 ? ' open' : '';
+  const list = [...units.values()].sort((a, b) => a.name.localeCompare(b.name)).map((u) => {
+    u.rows.sort((a, b) => String(a.order).localeCompare(String(b.order))); // the item's own order (S, M, L)
+    if (!u.gid) return `<div class="d-flex justify-content-between gap-2 px-3 py-2 border-bottom"><span>${esc(u.name)}</span><span class="text-body-secondary text-nowrap">${esc(fmt(u.rows[0].r))}</span></div>`;
+    const total = Catalog.groupMembers(u.gid).length;
+    return `<details class="cmp-item"${open}><summary><i class="bi bi-chevron-down grp-chev"></i><span class="fw-semibold">${esc(u.name)}</span> <span class="var-badge"><i class="bi bi-diagram-3"></i>${u.rows.length}${total > u.rows.length ? ` of ${total}` : ''}</span></summary>
+      <div class="cmp-rows">${u.rows.map((x) => `<div class="d-flex justify-content-between gap-2 py-1"><span>${esc(x.label)}</span><span class="text-body-secondary text-nowrap">${esc(fmt(x.r))}</span></div>`).join('')}</div></details>`;
+  }).join('');
+  const items = units.size;
+  return { items, html: `<div class="list-card small" style="max-height:50vh;overflow:auto">${list}</div>` };
+}
 
 function section(title, icon, body) {
   return `<div class="card mb-3"><div class="card-body"><h2 class="h6 mb-3"><i class="bi bi-${icon} me-2"></i>${title}</h2>${body}</div></div>`;
@@ -74,7 +99,8 @@ export default {
         <div class="small">Session valid until <b>${esc(fmtDateTime(new Date(Auth.expiresAt()).toISOString()))}</b>. After that, sign in again while online.</div>
         <div class="small mt-1">Device ID: <code class="user-select-all">${esc(Auth.deviceId())}</code></div>
         <div class="form-text">This account is linked to this device. To move it to another phone or change the password, call ${esc(CONFIG.SUPPORT_PHONE)}.</div>`)}
-      ${section('App & data', 'phone', `<div class="small mb-2">Version ${esc(CONFIG.APP_VERSION)} · <span class="storage-info">checking storage…</span></div>
+      ${section('App & data', 'phone', `<div class="small mb-1">Version ${esc(CONFIG.APP_VERSION)} · <span class="storage-info">checking storage…</span></div>
+        ${(() => { const o = Backup.productOverview(Catalog.allProducts()); return `<div class="small text-body-secondary mb-2">Catalogue: ${o.products} product${o.products === 1 ? '' : 's'} — ${o.items} item${o.items === 1 ? '' : 's'}${o.groups ? `, ${o.groups} with variations (${o.variations} sizes/colours)` : ''}.</div>`; })()}
         <div class="d-flex flex-wrap gap-2">
           <button class="btn btn-outline-secondary btn-install d-none"><i class="bi bi-download me-1"></i>Install app</button>
           ${manage ? '<button class="btn btn-outline-secondary btn-integrity"><i class="bi bi-shield-check me-1"></i>Check data integrity</button><button class="btn btn-outline-secondary btn-rebuild"><i class="bi bi-arrow-repeat me-1"></i>Recalculate stock</button>' : ''}
@@ -146,12 +172,19 @@ export default {
     } else $el.find('.storage-info').text('');
     $el.on('click', '.btn-integrity', async () => {
       const r = await UI.withLoading(() => Posting.integrityCheck(), 'Checking…');
-      await UI.confirmDialog(`<p>Checked ${r.checked.entries} ledger entries, ${r.checked.stockMoves} stock movements and ${r.checked.products} products.</p>${r.issues.length ? `<div class="alert alert-warning small">${r.issues.slice(0, 50).map(esc).join('<br>')}</div>` : '<div class="alert alert-success mb-0">No problems found.</div>'}`, { html: true, title: 'Data integrity', okLabel: 'OK' });
+      const o = Backup.productOverview(Catalog.allProducts());
+      const other = r.issues.filter((i) => !i.startsWith('Stock mismatch'));
+      const stock = r.stock?.length ? groupedList(r.stock, (x) => `cached ${x.cached} · ledger ${x.ledger}`) : null;
+      await UI.confirmDialog(`<p>Checked ${r.checked.entries} ledger entries, ${r.checked.stockMoves} stock movements and ${r.checked.products} products${o.variations ? ` (${o.items} items, ${o.variations} of them sizes/colours)` : ''}.</p>
+        ${r.issues.length ? `${other.length ? `<div class="alert alert-warning small">${other.slice(0, 50).map(esc).join('<br>')}</div>` : ''}
+        ${stock ? `<div class="fw-semibold small mb-1">Stock that does not match the stock ledger: ${r.stock.length} product${r.stock.length === 1 ? '' : 's'} in ${stock.items} item${stock.items === 1 ? '' : 's'}</div>${stock.html}<div class="form-text">Use <b>Recalculate stock</b> to correct these.</div>` : ''}` : '<div class="alert alert-success mb-0">No problems found.</div>'}`, { html: true, title: 'Data integrity', okLabel: 'OK' });
     });
     $el.on('click', '.btn-rebuild', async () => {
       try {
         const fixed = await UI.withLoading(() => Posting.rebuildStock(), 'Recalculating…');
-        UI.toast(fixed.length ? `Corrected stock for ${fixed.length} product(s)` : 'All stock quantities already match the stock ledger', fixed.length ? 'warning' : 'success');
+        if (!fixed.length) { UI.toast('All stock quantities already match the stock ledger'); return; }
+        const g = groupedList(fixed, (x) => `${x.was ?? 0} → ${x.now}`);
+        await UI.confirmDialog(`<p>Corrected stock for ${fixed.length} product${fixed.length === 1 ? '' : 's'} in ${g.items} item${g.items === 1 ? '' : 's'} (was → now):</p>${g.html}`, { html: true, title: 'Stock recalculated', okLabel: 'OK' });
       } catch (e) { UI.toastError(e); }
     });
   },
