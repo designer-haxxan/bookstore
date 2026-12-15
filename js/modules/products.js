@@ -1,6 +1,6 @@
 // Products & categories.
 import * as UI from '../core/ui.js';
-import { esc, fmtNum, fmtQty, debounce, compressImage, AppError, uuid, clean, lc } from '../core/utils.js';
+import { esc, fmtNum, fmtQty, debounce, compressImage, AppError, uuid, clean, lc, round2, num } from '../core/utils.js';
 import { money, pager, variantMatrix } from '../core/views.js';
 import * as Auth from '../services/auth.js';
 import * as Catalog from '../services/catalog.js';
@@ -116,16 +116,16 @@ async function createVariants(base, image, opts = {}) {
   const input = (name, value = '', extra = '') => `<input name="${name}" class="form-control form-control-sm" inputmode="decimal" value="${esc(value)}" ${extra}>`;
   const count = await UI.formModal({
     title: opts.title || `Variations of ${base.name}`, size: 'lg', submitLabel: `Create ${combos.length} product${combos.length === 1 ? '' : 's'}`,
-    body: `<p class="small text-body-secondary">Set the barcode, prices and opening stock for each variation. Leave a barcode empty if it has none.</p>
+    body: `<p class="small text-body-secondary">Set the barcode, prices and opening stock for each variation. Prices can differ (for example a larger size can cost more). Leave a barcode empty if it has none.</p>
       <div class="table-responsive"><table class="table table-sm align-middle variant-table mb-0">
-        <thead><tr><th>Variation</th><th>Barcode</th><th>Sale</th><th>Cost</th><th>Stock</th></tr></thead>
+        <thead><tr><th>Variation</th><th>Barcode</th><th>Sale</th><th>Cost</th><th>Wholesale</th><th>Stock</th></tr></thead>
         <tbody>${combos.map((c, i) => `<tr><td class="text-nowrap fw-semibold">${esc(c.label)}</td>
           <td>${input(`bc_${i}`, '', 'maxlength="60" style="min-width:120px"')}</td>
-          <td>${input(`sp_${i}`, base.salePrice)}</td><td>${input(`pp_${i}`, base.purchasePrice)}</td><td>${input(`os_${i}`, base.openingStock)}</td></tr>`).join('')}</tbody></table></div>`,
+          <td>${input(`sp_${i}`, base.salePrice)}</td><td>${input(`pp_${i}`, base.purchasePrice)}</td><td>${input(`wp_${i}`, base.wholesalePrice)}</td><td>${input(`os_${i}`, base.openingStock)}</td></tr>`).join('')}</tbody></table></div>`,
     onSubmit: async (v) => {
       const items = combos.map((c, i) => ({
         ...c, barcode: clean(v[`bc_${i}`], 60), sku: clean(base.sku, 60) ? `${clean(base.sku, 60)}-${code(c.label)}` : '',
-        salePrice: v[`sp_${i}`], purchasePrice: v[`pp_${i}`], openingStock: v[`os_${i}`],
+        salePrice: v[`sp_${i}`], purchasePrice: v[`pp_${i}`], wholesalePrice: v[`wp_${i}`], openingStock: v[`os_${i}`],
       }));
       // Check everything up front so a clash doesn't leave some variations created and others not.
       const used = (field, value) => Catalog.allProducts().some((p) => p[field] && lc(p[field]) === lc(value));
@@ -143,7 +143,7 @@ async function createVariants(base, image, opts = {}) {
         for (const it of items) {
           await Posting.saveProduct({
             name: `${base.name} (${it.label})`, sku: it.sku, barcode: it.barcode, kind: base.kind, author: base.author, publisher: base.publisher,
-            categoryId: base.categoryId, unit: base.unit, purchasePrice: it.purchasePrice, salePrice: it.salePrice, wholesalePrice: base.wholesalePrice,
+            categoryId: base.categoryId, unit: base.unit, purchasePrice: it.purchasePrice, salePrice: it.salePrice, wholesalePrice: it.wholesalePrice,
             minStock: base.minStock, openingStock: it.openingStock, trackStock: base.trackStock, image, active: true,
             groupId, groupName: base.name, variant: it.label,
           });
@@ -307,6 +307,81 @@ async function removeFromGroup(groupId) {
   return deleted + kept;
 }
 
+// Saves changes to existing products one by one (each save is its own transaction). Every field the product already has
+// is passed through, so only the given changes differ. Returns how many were saved.
+async function updateProducts(items) {
+  let done = 0; let lastErr = null;
+  for (const { p, changes } of items) {
+    try { await Posting.saveProduct({ ...p, ...changes, active: !!p.active }); done++; } catch (e) { lastErr = e; }
+  }
+  if (done < items.length) throw new AppError(`${done} of ${items.length} were saved. ${lastErr.message}`);
+  return done;
+}
+
+// Change the sale / cost / wholesale price of every variation in one dialog (variations can have different prices).
+async function editGroupPrices(groupId) {
+  const members = Catalog.groupMembers(groupId);
+  if (!members.length) return 0;
+  const name = members[0].groupName || members[0].name;
+  const pin = (n, v) => `<input name="${n}" class="form-control form-control-sm" inputmode="decimal" value="${esc(v ?? '')}">`;
+  const n = await UI.formModal({
+    title: `Prices: ${name}`, size: 'lg', submitLabel: 'Save prices',
+    body: `<p class="small text-body-secondary">Each variation has its own prices. To give them all the same price, type it in the first row and tap <b>Apply to all</b>.</p>
+      <div class="table-responsive"><table class="table table-sm align-middle variant-table mb-0">
+        <thead><tr><th>Variation</th><th>Sale</th><th>Cost</th><th>Wholesale</th></tr></thead>
+        <tbody><tr class="table-light"><td class="small"><button type="button" class="btn btn-sm btn-outline-secondary btn-apply-all">Apply to all</button></td>
+          <td><input class="form-control form-control-sm all-s" inputmode="decimal" placeholder="Sale"></td><td><input class="form-control form-control-sm all-c" inputmode="decimal" placeholder="Cost"></td><td><input class="form-control form-control-sm all-w" inputmode="decimal" placeholder="Wholesale"></td></tr>
+        ${members.map((p, i) => `<tr><td class="text-nowrap fw-semibold">${esc(p.variant || p.name)}${p.active ? '' : ' <span class="badge text-bg-secondary">Inactive</span>'}</td>
+          <td>${pin(`s_${i}`, p.salePrice)}</td><td>${pin(`c_${i}`, p.purchasePrice)}</td><td>${pin(`w_${i}`, p.wholesalePrice)}</td></tr>`).join('')}</tbody></table></div>`,
+    onShown: ($m) => {
+      $m.on('click', '.btn-apply-all', () => {
+        for (const [k, sel] of [['s', '.all-s'], ['c', '.all-c'], ['w', '.all-w']]) {
+          const v = $m.find(sel).val(); if (v !== '') $m.find(`[name^=${k}_]`).val(v);
+        }
+      });
+      $m.find('[name=s_0]').trigger('focus');
+    },
+    onSubmit: async (v) => {
+      const items = members.map((p, i) => ({ p, changes: { salePrice: v[`s_${i}`], purchasePrice: v[`c_${i}`], wholesalePrice: v[`w_${i}`] } }))
+        .filter(({ p, changes }) => round2(num(changes.salePrice)) !== round2(p.salePrice || 0) || round2(num(changes.purchasePrice)) !== round2(p.purchasePrice || 0) || round2(num(changes.wholesalePrice)) !== round2(p.wholesalePrice || 0));
+      if (!items.length) throw new AppError('No prices were changed.');
+      const done = await updateProducts(items);
+      UI.toast(`Prices updated for ${done} variation${done === 1 ? '' : 's'}`);
+      return done;
+    },
+  });
+  return n || 0;
+}
+
+// Rename an item (the item name and every variation's name) and/or move all its variations to another category.
+async function editGroupItem(groupId) {
+  const members = Catalog.groupMembers(groupId);
+  if (!members.length) return 0;
+  const name = members[0].groupName || members[0].name;
+  const cats = Catalog.allCategories();
+  const n = await UI.formModal({
+    title: `Edit ${name}`, submitLabel: 'Save',
+    body: `<div class="row g-2"><div class="col-12"><label class="form-label">Item name</label><input name="name" class="form-control" maxlength="120" value="${esc(name)}">
+      <div class="form-text">Each variation is named "<i>item name</i> (size / colour)", so renaming updates all ${members.length}.</div></div>
+      <div class="col-12"><label class="form-label">Category (all variations)</label><select name="categoryId" class="form-select"><option value="__keep">Keep as is</option><option value="">— none —</option>${UI.options(cats, '__keep')}</select></div></div>`,
+    onSubmit: async (v) => {
+      const newName = clean(v.name, 120);
+      if (!newName) throw new AppError('Enter the item name.');
+      const items = members.map((p) => {
+        const changes = {};
+        if (newName !== name) { changes.groupName = newName; changes.name = p.variant ? `${newName} (${p.variant})` : newName; }
+        if (v.categoryId !== '__keep' && v.categoryId !== (p.categoryId || '')) changes.categoryId = v.categoryId;
+        return { p, changes };
+      }).filter((x) => Object.keys(x.changes).length);
+      if (!items.length) throw new AppError('Nothing was changed.');
+      const done = await updateProducts(items);
+      UI.toast(`${done} variation${done === 1 ? '' : 's'} updated`);
+      return done;
+    },
+  });
+  return n || 0;
+}
+
 async function groupView(groupId, openProduct, redraw, canEdit) {
   const members = groupMembers(groupId);
   if (!members.length) return;
@@ -327,7 +402,8 @@ async function groupView(groupId, openProduct, redraw, canEdit) {
   }
   const m = UI.modal({
     title: name, size: 'lg',
-    footer: canEdit ? (Auth.can('product.delete') ? '<button class="btn btn-outline-danger me-auto btn-remove-var"><i class="bi bi-dash-lg me-1"></i>Remove size or colour</button>' : '')
+    footer: canEdit ? (Auth.can('product.delete') ? '<button class="btn btn-outline-danger me-auto btn-remove-var"><i class="bi bi-dash-lg me-1"></i>Remove size or colour</button>' : '<span class="me-auto"></span>')
+      + '<button class="btn btn-light btn-edit-prices"><i class="bi bi-tags me-1"></i>Edit prices</button><button class="btn btn-light btn-edit-item"><i class="bi bi-pencil me-1"></i>Rename</button>'
       + '<button class="btn btn-primary btn-add-var"><i class="bi bi-plus-lg me-1"></i>Add size or colour</button>' : null,
     body: `<div class="d-flex flex-wrap gap-3 small mb-3">
         <div>Variations <b>${members.length}</b></div>
@@ -344,6 +420,16 @@ async function groupView(groupId, openProduct, redraw, canEdit) {
     m.close(); await m.closed;
     if (await addToGroup(groupId)) redraw();
     groupView(groupId, openProduct, redraw, canEdit); // reopen so the new boxes are visible
+  });
+  m.$el.on('click', '.btn-edit-prices', async () => {
+    m.close(); await m.closed;
+    if (await editGroupPrices(groupId)) redraw();
+    groupView(groupId, openProduct, redraw, canEdit);
+  });
+  m.$el.on('click', '.btn-edit-item', async () => {
+    m.close(); await m.closed;
+    if (await editGroupItem(groupId)) redraw();
+    groupView(groupId, openProduct, redraw, canEdit);
   });
   m.$el.on('click', '.btn-remove-var', async () => {
     m.close(); await m.closed;

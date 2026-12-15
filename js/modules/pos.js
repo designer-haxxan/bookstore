@@ -236,7 +236,9 @@ async function openVariantGrid(groupId) {
   const sale = isSale();
   const lineOf = (p) => st.lines.find((l) => l.productId === p.id && !l.discount);
   const qtyInput = (p) => `<input class="form-control form-control-sm text-center vq" name="q_${esc(p.id)}" data-id="${esc(p.id)}" inputmode="decimal" placeholder="0" value="${lineOf(p) ? fmtQty(lineOf(p).qty).replace(/,/g, '') : ''}" aria-label="${esc(p.name)}">`;
-  const cell = (p) => `<div class="qcell">${qtyInput(p)}${p.trackStock === false ? '' : `<small>stock ${fmtQty(p.stock)}</small>`}</div>`;
+  const priced = new Set(members.map(priceOf)).size > 1; // variations with different prices show their own price
+  const note = (p) => [p.trackStock === false ? '' : `stock ${fmtQty(p.stock)}`, priced ? `@ ${fmtNum(priceOf(p))}` : ''].filter(Boolean).join(' · ');
+  const cell = (p) => `<div class="qcell">${qtyInput(p)}${note(p) ? `<small>${note(p)}</small>` : ''}</div>`;
   const body = variantMatrix(members, cell) || `<div class="list-card">${members.map((p) => `<div class="list-row"><div class="main"><div class="title">${esc(p.variant || p.name)}</div>
     <div class="sub">${p.trackStock === false ? '' : `stock ${fmtQty(p.stock)} · `}${fmtNum(priceOf(p))}</div></div><div style="width:90px">${qtyInput(p)}</div></div>`).join('')}</div>`;
   const entries = await UI.formModal({

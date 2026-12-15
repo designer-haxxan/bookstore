@@ -42,9 +42,17 @@ async function weekFigures() {
   const [sales, items] = await idb.read(['sales', 'saleItems'], (t) => Promise.all([t.getAllByIndex('sales', 'date', range), t.getAllByIndex('saleItems', 'date', range)]));
   const byDay = Object.fromEntries(days.map((d) => [d, { date: d, total: 0, count: 0 }]));
   for (const s of sales) if (s.status !== 'void' && byDay[s.date]) { byDay[s.date].total += s.total; byDay[s.date].count++; }
+  // Sales of the variations of one item (sizes / colours) add up under the item; a single variation keeps its full name.
   const prod = new Map();
-  for (const i of items) { const x = prod.get(i.productId) || { name: i.name, amount: 0, qty: 0 }; x.amount += i.amount; x.qty += i.qty; prod.set(i.productId, x); }
-  return { days: days.map((d) => ({ ...byDay[d], total: round2(byDay[d].total) })), top: [...prod.values()].sort((a, b) => b.amount - a.amount).slice(0, 5) };
+  for (const i of items) {
+    const p = Catalog.product(i.productId);
+    const key = p?.groupId || i.productId;
+    const x = prod.get(key) || { name: i.name, groupName: p?.groupName || '', amount: 0, qty: 0, ids: new Set() };
+    x.amount += i.amount; x.qty += i.qty; x.ids.add(i.productId); prod.set(key, x);
+  }
+  const top = [...prod.values()].sort((a, b) => b.amount - a.amount).slice(0, 5)
+    .map((x) => (x.groupName && x.ids.size > 1 ? { name: x.groupName, amount: x.amount, qty: x.qty, variations: x.ids.size } : { name: x.name, amount: x.amount, qty: x.qty, variations: 0 }));
+  return { days: days.map((d) => ({ ...byDay[d], total: round2(byDay[d].total) })), top };
 }
 
 const compact = (n) => (Math.abs(n) >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : Math.abs(n) >= 1e3 ? `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k` : String(Math.round(n)));
@@ -119,6 +127,19 @@ export default {
     const tracked = prods.filter((p) => p.trackStock !== false);
     const stockValue = tracked.reduce((s, p) => s + Math.max(0, p.stock) * (p.purchasePrice || 0), 0);
     const low = tracked.filter((p) => p.stock <= (p.minStock || 0)).sort((a, b) => a.stock - b.stock);
+    // Variations of one item count once in the tiles, and share one row in the low-stock list.
+    const itemCount = new Set(prods.map((p) => p.groupId || p.id)).size;
+    const lowItems = new Set(low.map((p) => p.groupId || p.id)).size;
+    const lowRows = []; const lowGroups = new Map();
+    for (const p of low) {
+      if (!p.groupId) { lowRows.push({ p }); continue; }
+      let g = lowGroups.get(p.groupId);
+      if (!g) {
+        g = { group: p.groupId, name: p.groupName || p.name, unit: p.unit, items: [], total: Catalog.groupMembers(p.groupId).filter((x) => x.active && x.trackStock !== false).length };
+        lowGroups.set(p.groupId, g); lowRows.push(g);
+      }
+      g.items.push(p);
+    }
     const customers = Catalog.allParties('customers').filter((c) => c.active).length;
     const suppliers = Catalog.allParties('suppliers').filter((c) => c.active).length;
     const lastBackup = pref.get('lastBackupAt');
@@ -160,8 +181,8 @@ export default {
       <div class="row g-2 stagger">
         ${tile('#/sales', 'receipt', 'indigo', 'Sales', `${f.salesCount} today · ${esc(cur())} ${fmtNum(f.sales)}`)}
         ${tile('#/purchases', 'bag-check', 'violet', 'Purchases', `${f.purchasesCount} today · ${esc(cur())} ${fmtNum(f.purchases)}`, 'purchase.manage')}
-        ${tile('#/products', 'box-seam', 'cyan', 'Products', `${prods.length} active items`)}
-        ${tile('#/stock', 'boxes', low.length ? 'red' : 'green', 'Inventory', low.length ? `${low.length} low / out of stock` : 'All stock levels fine')}
+        ${tile('#/products', 'box-seam', 'cyan', 'Products', `${itemCount} active item${itemCount === 1 ? '' : 's'}${prods.length > itemCount ? ` · ${prods.length} sizes/colours` : ''}`)}
+        ${tile('#/stock', 'boxes', low.length ? 'red' : 'green', 'Inventory', low.length ? `${lowItems} low / out of stock${low.length > lowItems ? ` (${low.length} sizes/colours)` : ''}` : 'All stock levels fine')}
         ${tile('#/customers', 'people', 'pink', 'Customers', `${customers} · due ${esc(cur())} ${fmtNum(rec)}`)}
         ${tile('#/suppliers', 'truck', 'slate', 'Suppliers', `${suppliers} · payable ${esc(cur())} ${fmtNum(pay)}`, 'purchase.manage')}
         ${tile('#/accounts', 'bank', 'green', 'Accounts', `Cash & bank ${esc(cur())} ${fmtNum(cash)}`, 'account.manage')}
@@ -191,7 +212,7 @@ export default {
         </div></div>
         <div class="col-lg-4"><div class="card viz-card h-100">
           <div class="viz-head"><div><div class="ttl">Top products</div><div class="sub">By sales amount, last 7 days</div></div></div>
-          ${wk.top.length ? wk.top.map((p) => `<div class="hbar"><div class="name">${esc(p.name)}</div><div class="amt money">${fmtNum(p.amount)}</div>
+          ${wk.top.length ? wk.top.map((p) => `<div class="hbar"><div class="name">${esc(p.name)}${p.variations ? ` <span class="var-badge"><i class="bi bi-diagram-3"></i>${p.variations}</span>` : ''}</div><div class="amt money">${fmtNum(p.amount)}</div>
             <div class="track"><div class="fill" style="width:${Math.max(3, (p.amount / wk.top[0].amount) * 100)}%"></div></div></div>`).join('') : UI.emptyState('No sales in the last 7 days', 'graph-up')}
         </div></div>
       </div>
@@ -200,7 +221,16 @@ export default {
         <div class="col-md-6"><div class="section-title mt-0"><h2>Recent sales</h2><a href="#/sales">View all</a></div>
           <div class="list-card">${f.recent.map((s) => `<a class="list-row" href="#/sales/${encodeURIComponent(s.id)}">${UI.avatar(s.customerName, 'round')}<div class="main"><div class="title">${esc(s.customerName)}</div><div class="sub">${esc(s.number)} · ${fmtTime(s.createdAt)}</div></div><div class="end"><div class="fw-bold money">${fmtNum(s.total)}</div>${s.balance > 0.004 ? '<span class="badge text-bg-warning">Credit</span>' : '<span class="badge bg-success-subtle text-success-emphasis">Paid</span>'}</div></a>`).join('') || UI.emptyState('No sales yet today', 'receipt')}</div></div>
         <div class="col-md-6"><div class="section-title mt-0"><h2>Low stock</h2><a href="#/stock">Inventory</a></div>
-          <div class="list-card">${low.slice(0, 6).map((p) => `<a class="list-row" href="#/stock/${encodeURIComponent(p.id)}">${UI.avatar(p.name)}<div class="main"><div class="title">${esc(p.name)}</div><div class="sub">Minimum ${fmtQty(p.minStock || 0)} ${esc(p.unit || '')}</div></div><div class="end"><span class="badge ${p.stock <= 0 ? 'text-bg-danger' : 'text-bg-warning'}"><i class="bi bi-${p.stock <= 0 ? 'x-octagon' : 'exclamation-triangle'} me-1"></i>${fmtQty(p.stock)} ${esc(p.unit || '')}</span></div></a>`).join('') || UI.emptyState('All stock levels are fine', 'check2-circle')}</div></div>
+          <div class="list-card">${lowRows.slice(0, 6).map((r) => {
+            if (r.group) {
+              const out = r.items.filter((x) => x.stock <= 0).length;
+              return `<a class="list-row" href="#/stock">${UI.avatar(r.name)}<div class="main"><div class="title">${esc(r.name)} <span class="var-badge"><i class="bi bi-diagram-3"></i>${r.total}</span></div>
+                <div class="sub">${esc(r.items.map((x) => `${x.variant || x.name} ${fmtQty(x.stock)}`).join(' · '))}</div></div>
+                <div class="end"><span class="badge ${out ? 'text-bg-danger' : 'text-bg-warning'}"><i class="bi bi-${out ? 'x-octagon' : 'exclamation-triangle'} me-1"></i>${r.items.length} of ${r.total} low</span></div></a>`;
+            }
+            const p = r.p;
+            return `<a class="list-row" href="#/stock/${encodeURIComponent(p.id)}">${UI.avatar(p.name)}<div class="main"><div class="title">${esc(p.name)}</div><div class="sub">Minimum ${fmtQty(p.minStock || 0)} ${esc(p.unit || '')}</div></div><div class="end"><span class="badge ${p.stock <= 0 ? 'text-bg-danger' : 'text-bg-warning'}"><i class="bi bi-${p.stock <= 0 ? 'x-octagon' : 'exclamation-triangle'} me-1"></i>${fmtQty(p.stock)} ${esc(p.unit || '')}</span></div></a>`;
+          }).join('') || UI.emptyState('All stock levels are fine', 'check2-circle')}</div></div>
       </div>`);
 
     UI.countUp(el, (v, node) => (node.dataset.money ? `${cur()} ${fmtNum(v)}` : String(Math.round(v))));
