@@ -17,6 +17,40 @@ const sum = (arr, f) => round2(arr.reduce((s, x) => s + ((typeof f === 'function
 // Column helpers: [label, type] where type ∈ text|money|qty|date
 const C = (label, type = 'text') => ({ label, type });
 
+// Variations of one item (every size and colour of a shirt) collapse into a group row above their own rows.
+// entries: [{ p: product, row }]. build(childRows, product) makes the group row; cmp orders groups and single rows together.
+// Rows carry kind/gid so tableHTML can fold them. With grouping off the rows are returned flat, sorted by cmp.
+function groupVariants(entries, on, build, cmp) {
+  if (!on) return entries.map((e) => e.row).sort(cmp);
+  const byGroup = new Map();
+  for (const e of entries) if (e.p?.groupId) { if (!byGroup.has(e.p.groupId)) byGroup.set(e.p.groupId, []); byGroup.get(e.p.groupId).push(e); }
+  const units = []; const done = new Set();
+  for (const e of entries) {
+    const gid = e.p?.groupId; const list = gid ? byGroup.get(gid) : null;
+    if (!list || list.length < 2) { units.push({ head: e.row, kids: [] }); continue; }
+    if (done.has(gid)) continue;
+    done.add(gid);
+    const order = Catalog.groupMembers(gid).map((q) => q.id); // the item's own order (S, M, L)
+    list.sort((a, b) => order.indexOf(a.p.id) - order.indexOf(b.p.id));
+    const head = build(list.map((x) => x.row), list[0].p);
+    head.kind = 'group'; head.gid = gid;
+    const kids = list.map((x) => { const r = [...x.row]; r[0] = { ...x.row[0], v: x.p.variant || x.row[0].v }; r.kind = 'child'; r.gid = gid; return r; });
+    units.push({ head, kids });
+  }
+  units.sort((a, b) => cmp(a.head, b.head));
+  return units.flatMap((u) => [u.head, ...u.kids]);
+}
+// Group row for variations: additive columns are summed; custom[j](head) overrides a column (e.g. an average).
+function sumHead(rows, p, cols, custom = {}) {
+  const head = [{ v: p.groupName || p.name, badge: rows.length }];
+  for (let j = 1; j < cols.length; j++) {
+    const type = cols[j].type;
+    head.push(type === 'qty' ? round3(rows.reduce((s, r) => s + (r[j] || 0), 0)) : type === 'money' ? round2(rows.reduce((s, r) => s + (r[j] || 0), 0)) : '');
+  }
+  for (const [j, f] of Object.entries(custom)) head[j] = f(head);
+  return head;
+}
+
 async function cashAccounts() { return (await idb.getAll('accounts')).filter((a) => ['cash', 'bank'].includes(a.type)); }
 
 function docRows(docs, partyKey, route) {
@@ -86,23 +120,26 @@ export const REPORTS = {
     },
   },
   'product-sales': {
-    title: 'Product-wise sales', icon: 'box-seam', group: 'Sales', filters: ['range'],
-    async run({ from, to }) {
+    title: 'Product-wise sales', icon: 'box-seam', group: 'Sales', filters: ['range', 'group'],
+    async run({ from, to, group }) {
       const [items, rets] = await Promise.all([byDate('saleItems', from, to), byDate('saleReturns', from, to)]);
       const map = new Map();
       const g = (id, name) => map.get(id) || (map.set(id, { name, qty: 0, amount: 0, cost: 0, rqty: 0, ramount: 0, rcost: 0 }), map.get(id));
       for (const i of items) { const x = g(i.productId, i.name); x.qty += i.qty; x.amount += i.amount; x.cost += i.qty * i.cost; }
       for (const r of live(rets)) for (const i of r.items) { const x = g(i.productId, i.name); x.rqty += i.qty; x.ramount += i.lineAmount ?? i.amount; x.rcost += i.qty * i.cost; }
-      const rows = [...map.entries()].map(([id, x]) => {
-        const net = round2(x.amount - x.ramount); const cost = round2(x.cost - x.rcost);
-        return [{ v: x.name, href: `#/stock/${id}` }, round3(x.qty), round3(x.rqty), round3(x.qty - x.rqty), net, cost, round2(net - cost)];
-      }).sort((a, b) => b[4] - a[4]);
       const canProfit = Auth.can('reports.profit');
       const cols = [C('Product'), C('Sold', 'qty'), C('Returned', 'qty'), C('Net qty', 'qty'), C('Net amount', 'money')];
       if (canProfit) cols.push(C('Cost', 'money'), C('Profit', 'money'));
-      return { summary: [['Products', rows.length], ['Net amount', money(sum(rows, (r) => r[4]))], ...(canProfit ? [['Gross profit', money(sum(rows, (r) => r[6]))]] : [])],
+      const entries = [...map.entries()].map(([id, x]) => {
+        const net = round2(x.amount - x.ramount); const cost = round2(x.cost - x.rcost);
+        const row = [{ v: x.name, href: `#/stock/${id}` }, round3(x.qty), round3(x.rqty), round3(x.qty - x.rqty), net, cost, round2(net - cost)];
+        return { p: Catalog.product(id), row: canProfit ? row : row.slice(0, 5) };
+      });
+      const cmp = (a, b) => b[4] - a[4];
+      const flat = entries.map((e) => e.row).sort(cmp);
+      return { summary: [['Products', flat.length], ['Net amount', money(sum(flat, (r) => r[4]))], ...(canProfit ? [['Gross profit', money(sum(flat, (r) => r[6]))]] : [])],
         note: 'Amounts are line amounts before bill-level discount and tax.',
-        cols, rows: canProfit ? rows : rows.map((r) => r.slice(0, 5)) };
+        cols, rows: groupVariants(entries, group, (rows, p) => sumHead(rows, p, cols), cmp), csv: [cols.map((c) => c.label), ...flat.map((r) => r.map(raw))] };
     },
   },
   purchases: {
@@ -124,16 +161,22 @@ export const REPORTS = {
     },
   },
   'product-purchases': {
-    title: 'Product-wise purchases', icon: 'boxes', group: 'Purchases', perm: 'purchase.manage', filters: ['range'],
-    async run({ from, to }) {
+    title: 'Product-wise purchases', icon: 'boxes', group: 'Purchases', perm: 'purchase.manage', filters: ['range', 'group'],
+    async run({ from, to, group }) {
       const [items, rets] = await Promise.all([byDate('purchaseItems', from, to), byDate('purchaseReturns', from, to)]);
       const map = new Map();
       const g = (id, name) => map.get(id) || (map.set(id, { name, qty: 0, amount: 0, rqty: 0, ramount: 0 }), map.get(id));
       for (const i of items) { const x = g(i.productId, i.name); x.qty += i.qty; x.amount += i.amount; }
       for (const r of live(rets)) for (const i of r.items) { const x = g(i.productId, i.name); x.rqty += i.qty; x.ramount += i.lineAmount ?? i.amount; }
-      const rows = [...map.entries()].map(([id, x]) => [{ v: x.name, href: `#/stock/${id}` }, round3(x.qty), round3(x.rqty), round3(x.qty - x.rqty), round2(x.amount - x.ramount), x.qty - x.rqty ? round2((x.amount - x.ramount) / (x.qty - x.rqty)) : 0]).sort((a, b) => b[4] - a[4]);
-      return { summary: [['Products', rows.length], ['Net amount', money(sum(rows, (r) => r[4]))]],
-        cols: [C('Product'), C('Purchased', 'qty'), C('Returned', 'qty'), C('Net qty', 'qty'), C('Net amount', 'money'), C('Avg rate', 'money')], rows };
+      const cols = [C('Product'), C('Purchased', 'qty'), C('Returned', 'qty'), C('Net qty', 'qty'), C('Net amount', 'money'), C('Avg rate', 'money')];
+      const entries = [...map.entries()].map(([id, x]) => ({ p: Catalog.product(id),
+        row: [{ v: x.name, href: `#/stock/${id}` }, round3(x.qty), round3(x.rqty), round3(x.qty - x.rqty), round2(x.amount - x.ramount), x.qty - x.rqty ? round2((x.amount - x.ramount) / (x.qty - x.rqty)) : 0] }));
+      const cmp = (a, b) => b[4] - a[4];
+      const flat = entries.map((e) => e.row).sort(cmp);
+      // A group's average rate is its net amount over its net quantity, not a sum of the variations' rates.
+      const build = (rows, p) => sumHead(rows, p, cols, { 5: (h) => (h[3] ? round2(h[4] / h[3]) : 0) });
+      return { summary: [['Products', flat.length], ['Net amount', money(sum(flat, (r) => r[4]))]],
+        cols, rows: groupVariants(entries, group, build, cmp), csv: [cols.map((c) => c.label), ...flat.map((r) => r.map(raw))] };
     },
   },
   'customer-ledger': {
@@ -192,16 +235,21 @@ export const REPORTS = {
     },
   },
   stock: {
-    title: 'Stock report', icon: 'clipboard-data', group: 'Inventory', filters: ['asof'],
-    async run({ date }) {
+    title: 'Stock report', icon: 'clipboard-data', group: 'Inventory', filters: ['asof', 'group'],
+    async run({ date, group }) {
       const qty = new Map();
       await idb.each('stockMoves', 'date', IDBKeyRange.upperBound(date), (m) => qty.set(m.productId, round3((qty.get(m.productId) || 0) + m.qty)));
-      const rows = Catalog.allProducts().filter((p) => p.trackStock !== false && (p.active || qty.get(p.id))).sort((a, b) => a.name.localeCompare(b.name))
-        .map((p) => { const q = qty.get(p.id) || 0; return [{ v: p.name, href: `#/stock/${p.id}` }, Catalog.category(p.categoryId)?.name || '', q, p.purchasePrice || 0, round2(q * (p.purchasePrice || 0)), round2(q * (p.salePrice || 0))]; });
-      return { summary: [['Products', rows.length], ['Total qty', fmtQty(sum(rows, (r) => r[2]))], ['Value at cost', money(sum(rows, (r) => r[4]))], ['Value at sale price', money(sum(rows, (r) => r[5]))]],
+      const cols = [C('Product'), C('Category'), C('Qty', 'qty'), C('Cost', 'money'), C('Value', 'money'), C('Sale value', 'money')];
+      const entries = Catalog.allProducts().filter((p) => p.trackStock !== false && (p.active || qty.get(p.id)))
+        .map((p) => { const q = qty.get(p.id) || 0; return { p, row: [{ v: p.name, href: `#/stock/${p.id}` }, Catalog.category(p.categoryId)?.name || '', q, p.purchasePrice || 0, round2(q * (p.purchasePrice || 0)), round2(q * (p.salePrice || 0))] }; });
+      const cmp = (a, b) => String(raw(a[0])).localeCompare(String(raw(b[0])));
+      const flat = entries.map((e) => e.row).sort(cmp);
+      // Unit cost differs between variations, so a group row leaves it blank; its value columns are sums.
+      const build = (rows, p) => { const h = sumHead(rows, p, cols, { 3: () => '' }); h[1] = new Set(rows.map((r) => r[1])).size === 1 ? rows[0][1] : ''; return h; };
+      return { summary: [['Products', flat.length], ['Total qty', fmtQty(sum(flat, (r) => r[2]))], ['Value at cost', money(sum(flat, (r) => r[4]))], ['Value at sale price', money(sum(flat, (r) => r[5]))]],
         note: 'Quantities are calculated from stock movements up to the selected date; values use current prices.',
-        cols: [C('Product'), C('Category'), C('Qty', 'qty'), C('Cost', 'money'), C('Value', 'money'), C('Sale value', 'money')], rows,
-        foot: ['Total', '', sum(rows, (r) => r[2]), '', sum(rows, (r) => r[4]), sum(rows, (r) => r[5])] };
+        cols, rows: groupVariants(entries, group, build, cmp), csv: [cols.map((c) => c.label), ...flat.map((r) => r.map(raw)), ['Total', '', sum(flat, (r) => r[2]), '', sum(flat, (r) => r[4]), sum(flat, (r) => r[5])]],
+        foot: ['Total', '', sum(flat, (r) => r[2]), '', sum(flat, (r) => r[4]), sum(flat, (r) => r[5])] };
     },
   },
   profit: {
@@ -233,7 +281,10 @@ export const REPORTS = {
 
 // ---------- rendering ----------
 function cell(v, type) {
-  if (v && typeof v === 'object') return v.href ? `<a href="${esc(v.href)}">${esc(v.v)}</a>` : esc(v.v);
+  if (v && typeof v === 'object') {
+    const badge = v.badge ? ` <span class="var-badge"><i class="bi bi-diagram-3"></i>${v.badge}</span>` : '';
+    return (v.href ? `<a href="${esc(v.href)}">${esc(v.v)}</a>` : esc(v.v)) + badge;
+  }
   if (v === '' || v === null || v === undefined) return '';
   if (type === 'money') return fmtNum(v);
   if (type === 'qty') return fmtQty(v);
@@ -242,11 +293,19 @@ function cell(v, type) {
 }
 const raw = (v) => (v && typeof v === 'object' ? v.v : v);
 
-function tableHTML(res) {
+// expanded: show every variation row (printing); on screen groups start folded.
+function tableHTML(res, expanded = false) {
   const num = (c) => (c.type === 'money' || c.type === 'qty' ? 'num' : '');
+  const trAttrs = (r, i) => {
+    const cls = [res.boldRows?.includes(i) ? 'fw-bold table-light' : ''];
+    if (r.kind === 'group') return `class="grp-rep" data-g="${esc(r.gid)}" aria-expanded="${expanded}" role="button" tabindex="0"`;
+    if (r.kind === 'child') return `class="grp-child ${expanded ? '' : 'd-none'}" data-g="${esc(r.gid)}"`;
+    return `class="${cls.join(' ')}"`;
+  };
+  const firstCell = (r, v, j, c) => (j === 0 && r.kind === 'group' ? `<i class="bi bi-chevron-down grp-chev"></i>${cell(v, c.type)}` : cell(v, c.type));
   return `<div class="table-responsive"><table class="table table-sm table-hover table-report mb-0">
     <thead><tr>${res.cols.map((c) => `<th class="${num(c)}">${esc(c.label)}</th>`).join('')}</tr></thead>
-    <tbody>${res.rows.length ? res.rows.map((r, i) => `<tr class="${res.boldRows?.includes(i) ? 'fw-bold table-light' : ''}">${r.map((v, j) => `<td class="${num(res.cols[j])}">${cell(v, res.cols[j].type)}</td>`).join('')}</tr>`).join('')
+    <tbody>${res.rows.length ? res.rows.map((r, i) => `<tr ${trAttrs(r, i)}>${r.map((v, j) => `<td class="${num(res.cols[j])}">${firstCell(r, v, j, res.cols[j])}</td>`).join('')}</tr>`).join('')
       : `<tr><td colspan="${res.cols.length}" class="text-center text-body-secondary py-4">No data for the selected filters</td></tr>`}</tbody>
     ${res.foot && res.rows.length ? `<tfoot><tr class="fw-semibold">${res.foot.map((v, j) => `<td class="${num(res.cols[j])}">${typeof v === 'number' ? cell(v, res.cols[j].type) : esc(v)}</td>`).join('')}</tr></tfoot>` : ''}
     </table></div>`;
@@ -277,6 +336,8 @@ async function renderReport(el, key) {
       ${fl.includes('date') || fl.includes('asof') ? `<div><label class="form-label small mb-0">${fl.includes('asof') ? 'As of' : 'Date'}</label><input type="date" name="date" class="form-control form-control-sm" value="${f.date}"></div>` : ''}
       ${fl.includes('customer') || fl.includes('customer*') ? partySel('customers', fl.includes('customer*')) : ''}
       ${fl.includes('supplier') || fl.includes('supplier*') ? partySel('suppliers', fl.includes('supplier*')) : ''}
+      ${fl.includes('group') ? `<div class="d-flex align-items-end gap-2 pb-1" style="flex:0 0 auto"><div class="form-check form-switch mb-0"><input class="form-check-input" type="checkbox" name="group" id="rep-group" checked><label class="form-check-label small" for="rep-group">Group variations</label></div>
+        <button type="button" class="btn btn-sm btn-light btn-expand-all" title="Expand or collapse all groups"><i class="bi bi-arrows-expand"></i></button></div>` : ''}
       ${fl.includes('cashAccount') || fl.includes('account') ? `<div><label class="form-label small mb-0">Account</label><select name="account" class="form-select form-select-sm">${UI.options(accs, 'cash')}</select></div>` : ''}
       <div class="d-flex align-items-end gap-1" style="flex:0 0 auto">
         ${fl.includes('range') ? '<div class="btn-group btn-group-sm"><button type="button" class="btn btn-outline-secondary" data-range="today">Today</button><button type="button" class="btn btn-outline-secondary" data-range="month">Month</button><button type="button" class="btn btn-outline-secondary" data-range="all">All</button></div>' : ''}
@@ -285,6 +346,7 @@ async function renderReport(el, key) {
     <div class="rep-out"></div>`);
   let res = null;
   const run = async () => {
+    if (fl.includes('group')) f.group = false; // an unticked checkbox is absent from the form data
     Object.assign(f, Object.fromEntries(new FormData($el.find('.rep-filters')[0]).entries()));
     if ((fl.includes('customer*') && !f.customer) || (fl.includes('supplier*') && !f.supplier)) {
       $el.find('.rep-out').html(UI.emptyState(`Select a ${fl.includes('customer*') ? 'customer' : 'supplier'} to view the ledger`, 'person')); res = null; return;
@@ -299,14 +361,17 @@ async function renderReport(el, key) {
   };
   const period = () => (fl.includes('range') ? `${fmtDate(f.from)} – ${fmtDate(f.to)}` : fmtDate(f.date));
   $el.on('submit', '.rep-filters', (e) => { e.preventDefault(); run(); });
-  $el.on('change', '.rep-filters select', run);
+  $el.on('change', '.rep-filters select, .rep-filters input[type=checkbox]', run);
+  const toggleGroup = ($tr, open) => { $tr.attr('aria-expanded', String(open)); $el.find(`tr.grp-child[data-g="${$tr.data('g')}"]`).toggleClass('d-none', !open); };
+  $el.on('click keydown', 'tr.grp-rep', function (e) { if (e.type === 'keydown' && e.key !== 'Enter') return; toggleGroup($(this), $(this).attr('aria-expanded') !== 'true'); });
+  $el.on('click', '.btn-expand-all', () => { const $g = $el.find('tr.grp-rep'); const open = $g.filter('[aria-expanded=true]').length < $g.length; $g.each(function () { toggleGroup($(this), open); }); });
   $el.on('click', '[data-range]', function () { const [a, b] = rangeFor(this.dataset.range); $el.find('[name=from]').val(a); $el.find('[name=to]').val(b); run(); });
   $el.on('click', '.btn-print', () => {
     if (!res) return;
     const b = getSettings().business;
     printHTML(`<div class="print-report"><h2>${esc(b.name)}</h2><div><b>${esc(rep.title)}</b>${res.title ? ' — ' + esc(res.title) : ''}</div><div>${esc(period())} · printed ${new Date().toLocaleString()}</div><br>
       ${res.summary ? `<table style="margin-bottom:8px"><tr>${res.summary.map(([l, v]) => `<td><div>${esc(l)}</div><b>${v}</b></td>`).join('')}</tr></table>` : ''}
-      ${res.html || tableHTML(res)}</div>`, { page: 'A4' });
+      ${res.html || tableHTML(res, true)}</div>`, { page: 'A4' });
   });
   $el.on('click', '.btn-csv', () => {
     if (!res) return;

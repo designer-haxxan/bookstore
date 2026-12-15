@@ -530,3 +530,13 @@ a.vcell { display: block; text-align: center; text-decoration: none; }
 /* Page sections animate in (each becomes its own layer), so a later section could paint over the header's dropdown
    (document actions: Edit / Return items / Void). Keep the header above the sections that follow it. */
 .page-header { position: relative; z-index: 3; }
+
+/* Reports: variations folded under one group row */
+.table-report tr.grp-rep { --bs-table-bg: color-mix(in srgb, var(--bs-primary) 8%, var(--surface)); cursor: pointer; font-weight: 600; }
+.table-report tr.grp-rep .grp-chev { margin-right: 6px; color: var(--bs-secondary-color); display: inline-block; transition: transform .25s var(--ease); transform: rotate(-90deg); }
+.table-report tr.grp-rep[aria-expanded="true"] .grp-chev { transform: none; }
+.table-report tr.grp-child td:first-child { padding-left: 2rem; color: var(--bs-secondary-color); }
+.table-report tr.grp-child { animation: fadeIn .25s both; }
+.print-report .grp-chev { display: none; }
+.print-report tr.grp-rep td { background: #eee; font-weight: bold; }
+.print-report tr.grp-child td:first-child { padding-left: 16px; }
